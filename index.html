@@ -151,7 +151,8 @@ async function fetchJson(url) {
     const out = await bridge.fetchJson(url);
     return typeof out === "string" ? JSON.parse(out) : out;
   }
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  const relay = "https://stock-relay-ian19-e289.vercel.app/api/proxy?url=" + encodeURIComponent(url);
+  const res = await fetch(relay, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error("HTTP " + res.status);
   return res.json();
 }
