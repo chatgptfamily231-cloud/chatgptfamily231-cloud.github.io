@@ -93,6 +93,13 @@
       .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
       .quote{margin:.75rem 0 0;background:var(--surface);border-radius:.75rem;padding:.625rem .875rem;font-size:.875rem;line-height:1.6;font-weight:500}
       .quote .who{color:var(--dim);font-size:.75rem;font-weight:700;white-space:nowrap}
+      .sell-guide{margin-top:.875rem;background:var(--surface);border-radius:.75rem;padding:.875rem 1rem}
+      .tranche{display:flex;gap:.625rem;padding:.5rem 0}
+      .tranche+.tranche{border-top:1px solid var(--border)}
+      .tranche-no{flex-shrink:0;width:1.5rem;height:1.5rem;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:.75rem;font-weight:800}
+      .sell-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.875rem}
+      .btn-sold{flex:1 1 10rem;background:var(--up);color:#fff;border-radius:999px;padding:.75rem 1rem;font-weight:800}
+      .btn-skip{flex:1 1 10rem;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:.75rem 1rem;font-weight:700}
     </style>
   </head>
   <body>
@@ -108,11 +115,14 @@
 
 // ---------- 저장소 ----------
 const STORE_KEY = "boyujusig-shell-v1";
-let store = { holdings: [], cash: null, chats: {}, snapshots: {}, nextId: 1 };
+let store = { holdings: [], cash: null, chats: {}, snapshots: {}, trades: [], dismissed: {}, nextId: 1, nextTradeId: 1 };
 try {
   const raw = localStorage.getItem(STORE_KEY);
   if (raw) store = Object.assign(store, JSON.parse(raw));
 } catch (e) { /* 저장소를 못 읽으면 빈 상태로 시작 */ }
+if (!Array.isArray(store.trades)) store.trades = [];
+if (!store.dismissed || typeof store.dismissed !== "object") store.dismissed = {};
+if (!Number.isInteger(store.nextTradeId) || store.nextTradeId < 1) store.nextTradeId = store.trades.length + 1;
 function saveStore() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) {}
 }
@@ -310,6 +320,74 @@ const QUOTES = {
   kostolany: ["주식투자에 필요한 건 돈, 생각, 그리고 인내다.", "앙드레 코스톨라니"],
 };
 const quoteText = (q) => q ? "\n“" + q[0] + "” — " + q[1] : "";
+function tradeDateLabel(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul", month: "long", day: "numeric" });
+}
+// 매도 추천이 나왔을 때: 추천 매도 가격과 분할매도 방법.
+// 분할은 며칠 끌며 가격을 맞히려는 게 아니라, 오늘(장 마감이면 다음 거래일) 안에
+// 나눠 팔아 한 번에 파는 후회와 체결가 흔들림을 줄이는 것이다. 반등이 안 오면
+// 마감 전 fallback 으로 마저 팔아 추천 수량을 그날 안에 끝낸다.
+function buildSellGuide(o) {
+  const qty = o.actionQty, price = o.price;
+  if (!qty || qty <= 0 || !price) return null;
+  const isStop = o.verdict === "reduce" && o.ret <= 0;
+  const isUrgent = o.verdict === "reduce"; // 추세가 꺾인 경우(손절·수익 축소 모두)
+  const dayWord = o.marketOpen ? "오늘" : "다음 거래일";
+  const recommendedPrice = roundTick(price);
+  const priceText = isStop
+    ? "추천 매도 가격은 현재가 " + fmtWon(recommendedPrice) + " 근처예요. 지정가를 걸면 현재가 또는 한두 호가 아래로 걸어 체결을 우선하세요. 반등을 기다리다 못 파는 게 제일 나쁩니다. 손절은 가격이 아니라 속도가 먼저예요."
+    : isUrgent
+      ? "추천 매도 가격은 현재가 " + fmtWon(recommendedPrice) + " 근처예요. 추세가 꺾이기 시작했으니, 더 높은 가격에 걸어두고 기다리지 마세요. 현재가 근처 지정가로 확실히 챙기는 게 먼저예요."
+      : "추천 매도 가격은 현재가 " + fmtWon(recommendedPrice) + " ~ " + fmtWon(roundTick(price * 1.005)) + " 사이예요. 그 위로 욕심내서 걸어두면 못 팔고 내려올 수 있어요. 이 구간이면 충분합니다.";
+  const splitCounts = (ratios) => {
+    const raw = ratios.map((r) => qty * r);
+    const counts = raw.map((n) => Math.max(1, Math.floor(n)));
+    let diff = qty - counts.reduce((s, n) => s + n, 0);
+    const byRemainder = raw.map((n, i) => i)
+      .sort((a, b) => (raw[b] - Math.floor(raw[b])) - (raw[a] - Math.floor(raw[a])));
+    let i = 0;
+    while (diff > 0) { counts[byRemainder[i % byRemainder.length]] += 1; diff -= 1; i += 1; }
+    while (diff < 0) {
+      const idx = counts.lastIndexOf(Math.max.apply(null, counts));
+      if (counts[idx] <= 1) break;
+      counts[idx] -= 1; diff += 1;
+    }
+    return counts;
+  };
+  let tranches;
+  if (qty <= 2) {
+    tranches = [{ qty, price: recommendedPrice, when: "지금 한 번에 파세요. " + qty + "주는 나눌 의미가 없어요." }];
+  } else if (isUrgent) {
+    const counts = splitCounts([0.6, 0.4]);
+    tranches = [
+      { qty: counts[0], price: recommendedPrice, when: "지금 바로 파세요. 먼저 확실히 줄이는 게 목적이에요." },
+      { qty: counts[1], price: roundTick(price * 1.01),
+        when: "장중 반등해서 이 가격 오면 파세요. 안 오면 " + dayWord + " 마감 30분 전까지 마저 파세요. 내일로 끌지 마세요." },
+    ];
+  } else if (qty >= 9) {
+    const counts = splitCounts([0.4, 0.3, 0.3]);
+    tranches = [
+      { qty: counts[0], price: recommendedPrice, when: "지금 바로 파세요. 수익부터 내 돈으로 만드는 단계예요." },
+      { qty: counts[1], price: roundTick(price * 1.007),
+        when: "장중 반등해서 이 가격 오면 파세요. 안 오면 " + dayWord + " 마감 1시간 전까지 마저 파세요." },
+      { qty: counts[2], price: roundTick(price * 1.014),
+        when: "조금 더 오르면 파세요. 안 오면 " + dayWord + " 마감 30분 전까지 마저 파세요. 며칠 끌면 계획이 흐려져요." },
+    ];
+  } else {
+    const counts = splitCounts([0.5, 0.5]);
+    tranches = [
+      { qty: counts[0], price: recommendedPrice, when: "지금 바로 파세요." },
+      { qty: counts[1], price: roundTick(price * 1.01),
+        when: "장중 반등해서 이 가격 오면 파세요. 안 오면 " + dayWord + " 마감 30분 전까지 마저 파세요." },
+    ];
+  }
+  const note = qty <= 2
+    ? "다 팔고 나면 아래 「팔았어」를 눌러 기록하세요. 보유수량이 자동으로 바뀌고, 남은 수량으로 다시 분석해 드려요."
+    : "분할매도는 가격을 맞히려는 게 아니에요. 한 번에 다 팔고 오르면 후회하고, 안 팔고 내리면 더 후회하니 나눠서 그 흔들림을 줄이는 겁니다. 원칙은 " + dayWord + " 안에 추천 수량 " + fmtNum(qty) + "주를 끝내는 거예요. 일부만 팔았으면 「팔았어」에서 실제로 판 수량만 적으세요. 남은 매도 수량을 이어서 알려드려요.";
+  return { recommendedPrice, priceText, tranches, note, isStop };
+}
 
 function analyze(h, snap) {
   const bars = snap.bars;
@@ -420,6 +498,52 @@ function analyze(h, snap) {
       : "지지 가격을 회복하지 못하면 일부 팔아서 줄이세요.";
   }
 
+  // 지난 매도 기록 반영: 추천 수량을 다 팔았으면 같은 이유로 또 팔라고 하지 않고
+  // 남은 수량 기준으로 다시 본다. 일부만 팔았으면 남은 매도 수량을 이어서 알린다.
+  // 단, 판 뒤 남은 물량의 손절선(triggerPrice)을 깨면 남은 것도 팔라고 바꾸고,
+  // 판 가격보다 10% 이상 더 오르면 새 익절 구간으로 다시 판단한다.
+  const remainTrigger = ma60 !== null && ma60 < price ? ma60 : stop ? stop.value : hardStop;
+  const ls = h.lastSell && h.lastSell.avgPrice === h.avgPrice && h.lastSell.qtyAfter === qty ? h.lastSell : null;
+  const lsPartial = ls && ls.soldQty < ls.recommendedQty ? ls : null;
+  const lsCompleted = ls && ls.soldQty >= ls.recommendedQty ? ls : null;
+  let suppressedBySale = false;
+  let remainderSell = false;
+  const baseIsSell = actionKind === "sell" && actionQty > 0;
+  const tradingDate = todayBar ? todayBar.date : null;
+  if (lsPartial && (baseIsSell || lsPartial.tradingDate === tradingDate)) {
+    remainderSell = true;
+    verdict = baseIsSell ? verdict : lsPartial.verdict;
+    actionKind = "sell";
+    actionQty = Math.min(qty, lsPartial.recommendedQty - lsPartial.soldQty);
+    headline = "마저 파세요. " + actionQty + "주 남았어요";
+    actionText = tradeDateLabel(lsPartial.at) + "에 추천 " + lsPartial.recommendedQty + "주 중 " + lsPartial.soldQty +
+      "주를 " + fmtWon(lsPartial.price) + "에 팔았어요. 계획이 아직 안 끝났습니다. 남은 매도 수량 " + actionQty +
+      "주를 마저 파세요. 보유는 지금 " + qty + "주예요.";
+    nextCondition = lsPartial.nextCondition || nextCondition;
+  } else if (lsCompleted && baseIsSell) {
+    const triggerBroken = lsCompleted.triggerPrice && price < lsCompleted.triggerPrice;
+    const roseSinceSale = ret > 0 && lsCompleted.price > 0 && price >= lsCompleted.price * 1.1;
+    if (triggerBroken) {
+      verdict = "reduce"; actionKind = "sell"; actionQty = qty;
+      headline = "남은 " + qty + "주 전부 파세요";
+      actionText = tradeDateLabel(lsCompleted.at) + "에 " + lsCompleted.soldQty + "주를 팔고 남은 " + qty +
+        "주는 손절선 " + fmtWon(roundTick(lsCompleted.triggerPrice)) + "를 깨기 전까지 들고 가기로 했어요. 지금 그 선 아래예요. 약속대로 남은 것도 파세요. 더 버티면 안 됩니다.";
+      nextCondition = "판 뒤에는 마감 가격이 20일선 위로 회복하고 추세가 위로 돌아설 때만 다시 보세요. 그 전에는 현금으로 두세요.";
+    } else if (!roseSinceSale) {
+      suppressedBySale = true;
+      verdict = "hold"; actionKind = "none"; actionQty = 0;
+      headline = "남은 " + qty + "주는 들고 가세요";
+      actionText = tradeDateLabel(lsCompleted.at) + "에 " + lsCompleted.soldQty + "주를 " + fmtWon(lsCompleted.price) +
+        "에 팔았어요 (실현손익 " + (lsCompleted.realized > 0 ? "+" : "") + fmtWon(lsCompleted.realized) +
+        "). 그 계획은 끝났습니다. 같은 이유로 또 팔지 마세요. 남은 " + qty + "주 기준으로 다시 분석한 판정이에요. " +
+        (ret > 0 ? "수익 구간이지만, 아래 선을 깨기 전에는 들고 가세요." : "이미 줄였으니, 남은 건 아래 선을 깨는지 보세요.");
+      nextCondition = lsCompleted.nextCondition || nextCondition;
+    } else {
+      actionText = tradeDateLabel(lsCompleted.at) + "에 " + lsCompleted.soldQty + "주를 " + fmtWon(lsCompleted.price) +
+        "에 판 뒤에도 10% 넘게 더 올랐어요. 새 익절 구간입니다. " + actionText;
+    }
+  }
+
   // 물타기·손절·익절 계획
   const addQty = Math.max(1, Math.floor(qty / 3));
   const plan = [];
@@ -440,7 +564,12 @@ function analyze(h, snap) {
     plan.push({ kind: "add", timing: addTiming, status: "no", price: null, qty: 0,
       detail: "지금 사지 마세요. 추세도 안 섰는데 사는 건 투자가 아니라 도박입니다. 추세가 위로 정리되고 가격이 잠깐 눌릴 때만 검토하세요. 그때까지 현금은 현금대로 두세요." });
   }
-  if (verdict === "reduce" && ret > 0) {
+  if (suppressedBySale && lsCompleted) {
+    plan.push({ kind: "stop_loss", timing: null, status: "wait",
+      price: roundTick(lsCompleted.triggerPrice || remainTrigger), qty,
+      detail: "이미 " + lsCompleted.soldQty + "주를 팔았으니 지금 또 팔지 마세요. 남은 " + qty + "주는 마감 가격이 " +
+        fmtWon(roundTick(lsCompleted.triggerPrice || remainTrigger)) + " 아래로 내려갈 때만 전부 파세요. 그 위에서는 들고 가세요. 선을 정했으면 지키는 겁니다." });
+  } else if (verdict === "reduce" && ret > 0) {
     const remainQty = qty - actionQty;
     const remainStop = ma60 !== null && ma60 < price ? ma60 : hardStop;
     plan.push({ kind: "stop_loss", timing: null, status: remainQty > 0 ? "wait" : "no",
@@ -461,12 +590,19 @@ function analyze(h, snap) {
     plan.push({ kind: "stop_loss", timing: null, status: "now", price: roundTick(price), qty: half,
       detail: "이미 지지 가격 아래예요. 늦었습니다. 절반인 " + half + "주 팔아 위험부터 낮추세요." });
   }
-  if (verdict === "take_profit") {
+  if (suppressedBySale && lsCompleted) {
+    const target = lsCompleted.price * 1.1;
+    plan.push({ kind: "take_profit", timing: null, status: "wait", price: roundTick(target), qty: third,
+      detail: "지난번 판 가격 " + fmtWon(lsCompleted.price) + "보다 10% 더 오른 " + fmtWon(roundTick(target)) +
+        " 근처까지 오르면 " + third + "주(1/3) 추가로 팔아 수익을 챙기세요. 그 전에는 성급하게 또 팔지 마세요." });
+  } else if (verdict === "take_profit") {
     plan.push({ kind: "take_profit", timing: null, status: "now", price: roundTick(price), qty: actionQty,
-      detail: "지금 가격에 " + actionQty + "주 팔아 수익을 확정하세요. 전부 파는 게 아닙니다. 남은 " + (qty - actionQty) + "주는 추세가 살아 있는 동안만 들고 가세요." });
+      detail: "지금 가격에 " + actionQty + "주 팔아 수익을 확정하세요." +
+        (qty - actionQty > 0 ? " 전부 파는 게 아닙니다. 남은 " + (qty - actionQty) + "주는 추세가 살아 있는 동안만 들고 가세요." : "") });
   } else if (verdict === "reduce" && ret > 0) {
     plan.push({ kind: "take_profit", timing: null, status: "now", price: roundTick(price), qty: actionQty,
-      detail: "추세가 꺾이기 시작했습니다. 지금 가격에 " + actionQty + "주 팔아 수익부터 확정하세요. 전부 파는 게 아닙니다. 남은 " + (qty - actionQty) + "주는 위 손절 가격을 깨기 전까지만 들고 가세요." });
+      detail: "추세가 꺾이기 시작했습니다. 지금 가격에 " + actionQty + "주 팔아 수익부터 확정하세요." +
+        (qty - actionQty > 0 ? " 전부 파는 게 아닙니다. 남은 " + (qty - actionQty) + "주는 위 손절 가격을 깨기 전까지만 들고 가세요." : "") });
   } else if (verdict === "reduce" && actionQty >= qty) {
     plan.push({ kind: "take_profit", timing: null, status: "no", price: null, qty: 0,
       detail: "전부 파는 계획이라 따로 익절할 물량은 없어요." });
@@ -488,7 +624,11 @@ function analyze(h, snap) {
     : verdict === "watch" ? QUOTES.fallingKnife
     : ret > 0 ? QUOTES.buffettPatience
     : QUOTES.kostolany;
+  const sellGuide = actionKind === "sell" && actionQty > 0
+    ? buildSellGuide({ verdict, ret, price, actionQty, quantity: qty, marketOpen: snap.marketStatus === "OPEN" })
+    : null;
   return { verdict, plan, headline, actionKind, actionQty, actionText, nextCondition, quote,
+    sellGuide, remainTrigger, tradingDate, suppressedBySale, remainderSell,
     retPct: ret * 100, evalAmount, evalProfit, ma5, ma20, ma60, trend, valueRatio, high20, low20 };
 }
 function chartPoints(snap) {
@@ -621,6 +761,7 @@ const ui = {
   lookupErrors: {}, confirmDeleteId: null,
   chartPeriod: {}, chatDraft: {}, chatError: {},
   cashDraft: null, cashError: "",
+  sellFormId: null, sellDraftQty: "", sellDraftPrice: "", sellError: "",
 };
 function holdingViews() {
   const views = store.holdings.map((h) => {
@@ -664,6 +805,8 @@ const GLOSSARY = [
   ["평단", "내가 산 가격들의 평균이에요. 현재가가 평단보다 위면 수익 구간, 아래면 손실 구간이에요."],
   ["5일선·20일선", "최근 5일·20일 마감 가격의 평균이에요. 현재가가 이 선 위면 최근 흐름이 위쪽, 아래면 아래쪽으로 꺾인 거예요."],
   ["현금도 종목", "현금을 들고 있는 것도 하나의 투자 결정이에요. 살 자리가 없을 때 억지로 사는 것보다, 현금을 들고 기다리는 게 나을 때가 많아요."],
+  ["분할매도", "팔 수량을 한 번에 다 팔지 않고 2~3번 나눠 파는 거예요. 가격을 맞히려는 게 아니라, 한 번에 팔 때의 후회와 체결가 흔들림을 줄이는 방법이에요."],
+  ["실현손익", "실제로 팔아서 확정된 손익이에요. (판 가격 − 평단) × 판 수량으로 계산해요. 팔기 전 평가손익과는 달라요."],
 ];
 const SLICE_COLORS = ["#1b4fd8", "#e02b3c", "#f5a623", "#12b76a", "#a78bfa", "#0ea5e9", "#ec4899", "#84cc16", "#f97316", "#14b8a6"];
 const CASH_COLOR = "#94a3b8";
@@ -671,6 +814,80 @@ const CASH_COLOR = "#94a3b8";
 function quoteHtml(q) {
   if (!q) return "";
   return '<p class="quote">“' + esc(q[0]) + '” <span class="who">— ' + esc(q[1]) + "</span></p>";
+}
+function sellSignature(v) {
+  if (!v.analysis) return "";
+  return [v.id, v.analysis.verdict, v.analysis.actionQty, v.quantity, v.analysis.tradingDate || ""].join("|");
+}
+function sellActionHtml(v) {
+  const a = v.analysis, snap = v.snap;
+  if (!a || !snap || a.actionKind !== "sell" || a.actionQty <= 0) return "";
+  const guide = a.sellGuide;
+  const signature = sellSignature(v);
+  const dismissed = !!store.dismissed[signature];
+  const formOpen = ui.sellFormId === v.id;
+  let guideHtml = "";
+  if (guide) {
+    guideHtml = '<div class="sell-guide"><p class="xbold" style="margin:0">이렇게 파세요 — 추천 매도 가격과 분할매도</p>' +
+      '<p class="sm" style="line-height:1.6;margin:.375rem 0 0">' + esc(guide.priceText) + "</p>" +
+      '<div style="margin-top:.5rem">' + guide.tranches.map((t, i) =>
+        '<div class="tranche"><span class="tranche-no" aria-hidden="true">' + (i + 1) + '</span><div style="min-width:0">' +
+        '<p class="sm" style="margin:0"><span class="xbold">' + (guide.tranches.length > 1 ? (i + 1) + "차 " : "") +
+        fmtNum(t.qty) + "주 · " + fmtWon(t.price) + " 근처</span></p>" +
+        '<p class="small dim" style="line-height:1.6;margin:.125rem 0 0">' + esc(t.when) + "</p></div></div>").join("") +
+      '</div><p class="small dim" style="line-height:1.6;margin:.625rem 0 0">' + esc(guide.note) + "</p></div>";
+  }
+  let actionHtml;
+  if (formOpen) {
+    actionHtml = '<form class="sell-form" data-id="' + v.id + '" style="margin-top:.875rem;background:var(--surface);border-radius:.75rem;padding:.875rem 1rem">' +
+      '<p class="xbold" style="margin:0">실제로 판 내용을 적어 주세요</p>' +
+      '<p class="small dim" style="line-height:1.6;margin:.25rem 0 0">추천은 ' + fmtNum(a.actionQty) + "주예요. 분할매도 1차만 팔았으면 실제로 판 수량만 적으세요. 남은 매도 수량은 이어서 알려드리고, 보유수량" +
+      (store.cash !== null ? "과 가용 현금" : "") + "에 반영한 뒤 남은 수량으로 다시 분석해요.</p>" +
+      '<div style="margin-top:.75rem;display:grid;grid-template-columns:1fr 1fr;gap:.75rem">' +
+      '<div><label class="flabel" for="sell-qty-' + v.id + '">판 수량 (주)</label>' +
+      '<input id="sell-qty-' + v.id + '" class="input sell-qty-input" inputmode="numeric" autocomplete="off" value="' + esc(ui.sellDraftQty) + '"></div>' +
+      '<div><label class="flabel" for="sell-price-' + v.id + '">판 가격 (원)</label>' +
+      '<input id="sell-price-' + v.id + '" class="input sell-price-input" inputmode="decimal" autocomplete="off" value="' + esc(ui.sellDraftPrice) + '"></div></div>' +
+      (ui.sellError ? '<p role="status" class="ferr">' + esc(ui.sellError) + "</p>" : "") +
+      '<div class="sell-actions"><button type="submit" class="btn-sold">기록하고 재분석하기</button>' +
+      '<button type="button" class="btn-skip sell-cancel">취소</button></div></form>';
+  } else if (dismissed) {
+    actionHtml = '<div style="margin-top:.875rem;background:var(--surface);border-radius:.75rem;padding:.875rem 1rem">' +
+      '<p class="sm bold" style="margin:0">안 팔았다고 기록했어요.</p>' +
+      '<p class="small dim" style="line-height:1.6;margin:.25rem 0 0">보유수량은 그대로 ' + fmtNum(v.quantity) +
+      "주예요. 판정은 바뀌지 않았으니, 다음 거래일이나 판정이 바뀌면 다시 물어볼게요. 마음이 바뀌어 팔았으면 아래 버튼으로 기록하세요.</p>" +
+      '<div class="sell-actions"><button type="button" class="btn-sold sell-reopen-btn" data-id="' + v.id +
+      '" data-qty="' + a.actionQty + '" data-price="' + snap.price + '" data-sig="' + esc(signature) + '">그래도 팔았어</button></div></div>';
+  } else {
+    actionHtml = '<div class="sell-actions">' +
+      '<button type="button" class="btn-sold sell-done-btn" data-id="' + v.id + '" data-qty="' + a.actionQty +
+      '" data-price="' + snap.price + '">팔았어 (' + fmtNum(a.actionQty) + "주)</button>" +
+      '<button type="button" class="btn-skip sell-skip-btn" data-id="' + v.id + '" data-sig="' + esc(signature) + '">안 팔았어</button></div>' +
+      '<p class="small dim" style="line-height:1.6;margin:.5rem 0 0">「팔았어」를 누르면 실제로 판 수량·가격을 확인한 뒤 보유수량을 바꾸고, 판 기록을 기억한 채 남은 수량으로 다시 분석해요.</p>';
+  }
+  return guideHtml + actionHtml;
+}
+function tradeHistoryHtml(trades, heading) {
+  if (!trades.length) return "";
+  const latestByHolding = {};
+  store.trades.forEach((t) => {
+    if (!latestByHolding[t.holdingId] || t.id > latestByHolding[t.holdingId]) latestByHolding[t.holdingId] = t.id;
+  });
+  const sorted = trades.slice().sort((x, y) => y.id - x.id);
+  return '<section aria-label="' + esc(heading) + '" style="margin-top:1.25rem">' +
+    '<h3 class="xbold" style="font-size:1rem;margin:0">' + esc(heading) + "</h3>" +
+    '<ul class="plain divide" style="margin-top:.5rem;background:var(--surface-2);border-radius:var(--radius);padding:0 1rem">' +
+    sorted.map((t) => '<li style="padding:.75rem 0">' +
+      '<div class="row wrap" style="gap:.25rem .5rem;align-items:baseline">' +
+      '<span class="sm xbold">' + esc(tradeDateLabel(t.at)) + " 매도 " + fmtNum(t.soldQty) + "주 · " + fmtWon(t.price) + "</span>" +
+      '<span class="sm bold ' + signCls(t.realized) + '">실현손익 ' + (t.realized > 0 ? "+" : "") + fmtWon(t.realized) + "</span>" +
+      (latestByHolding[t.holdingId] === t.id
+        ? '<button type="button" class="ml-auto small bold dim trade-undo" data-trade-id="' + t.id + '" aria-label="' + esc(t.name) + ' 매도 기록 되돌리기">되돌리기</button>' : "") +
+      '</div><p class="small dim" style="line-height:1.6;margin:.25rem 0 0">' + esc(t.name) + " 보유 " +
+      fmtNum(t.qtyBefore) + "주 → " + fmtNum(t.qtyAfter) + "주" +
+      (t.headline ? " · 당시 판정 「" + esc(t.headline) + "」" : "") +
+      (t.cashAdded > 0 ? " · 판 돈 " + fmtWon(t.cashAdded) + " 현금에 반영" : "") + "</p></li>").join("") +
+    "</ul></section>";
 }
 function donutSvg(slices, total) {
   const R = 78, C = 2 * Math.PI * R;
@@ -918,12 +1135,22 @@ function chartHtml(v) {
 }
 
 // ---------- 종목별 채팅 (앱 데이터 기준 규칙 답변) ----------
-const QUICK_QUESTIONS = ["물타기 가격과 시점 다시 알려줘", "손절은 왜 그 가격이야?", "수급은 어때?", "지금 팔아야 해, 들고 가야 해?"];
+const QUICK_QUESTIONS = ["물타기 가격과 시점 다시 알려줘", "손절은 왜 그 가격이야?", "수급은 어때?", "지금 팔아야 해, 들고 가야 해?", "매도 기록 알려줘"];
 function chatAnswer(v, question, views, evalSum) {
   const q = question.replace(/\s/g, "");
   const a = v.analysis, snap = v.snap;
   if (/뉴스|실적|공시|목표주가|재무|배당/.test(q))
     return "뉴스·실적·공시 같은 정보는 이 앱 데이터에는 없어서 확인할 수 없어요. 이 앱은 차트·계획·수급만으로 답해요.";
+  const myTrades = store.trades.filter((t) => t.holdingId === v.id).slice().sort((x, y) => y.id - x.id);
+  if (/매도기록|판매기록|팔았던|실현손익|지난번.*팔/.test(q)) {
+    if (!myTrades.length)
+      return "아직 기록된 매도가 없어요. 팔라고 판정이 나왔을 때 「팔았어」 버튼을 누르면, 판 수량·가격·실현손익을 기억하고 남은 수량으로 다시 분석해 드려요.";
+    const totalRealized = myTrades.reduce((s, t) => s + t.realized, 0);
+    return myTrades.map((t) => tradeDateLabel(t.at) + " 매도 " + t.soldQty + "주 · " + fmtWon(t.price) +
+      " · 실현손익 " + (t.realized > 0 ? "+" : "") + fmtWon(t.realized) +
+      " · 보유 " + t.qtyBefore + "주 → " + t.qtyAfter + "주").join("\n") +
+      "\n누적 실현손익은 " + (totalRealized > 0 ? "+" : "") + fmtWon(totalRealized) + "예요. 지금 보유는 " + v.quantity + "주이고, 분석은 이 수량 기준이에요.";
+  }
   if (!a || !snap)
     return "아직 시세를 불러오지 못해서 가격 관련 답을 할 수 없어요. 위 새로고침을 눌러 시세를 불러온 뒤 다시 물어봐 주세요.";
   const planOf = (kind) => a.plan.find((p) => p.kind === kind);
@@ -969,20 +1196,31 @@ function chatAnswer(v, question, views, evalSum) {
       "%예요. 이 종목 비중은 " + (total > 0 ? ((a.evalAmount / total) * 100).toFixed(1) : "0") + "%예요.\n" +
       advice.headline + " — " + advice.bullets[0] + quoteText(advice.quote || QUOTES.cash);
   }
-  if (/평단|수익률|얼마벌|손익|평가/.test(q))
+  if (/평단|수익률|얼마벌|손익|평가/.test(q)) {
+    const totalRealized = myTrades.reduce((s, t) => s + t.realized, 0);
     return "평단 " + fmtWon(v.avgPrice) + " · " + v.quantity + "주, 현재가 " + fmtWon(snap.price) + "예요.\n" +
       "평단 대비 " + fmtPct(a.retPct) + ", 평가금액 " + fmtWon(a.evalAmount) + ", 평가손익 " +
-      (a.evalProfit > 0 ? "+" : "") + fmtWon(a.evalProfit) + "예요.";
+      (a.evalProfit > 0 ? "+" : "") + fmtWon(a.evalProfit) + "예요." +
+      (myTrades.length ? "\n이미 팔아서 확정된 실현손익은 누적 " + (totalRealized > 0 ? "+" : "") + fmtWon(totalRealized) + "예요." : "");
+  }
   if (/차트|추세|흐름|5일선|20일선|60일선|이평/.test(q))
     return "최근 흐름은 " + a.trend + "예요. 현재가 " + fmtWon(snap.price) +
       ", 5일선 " + (a.ma5 ? fmtWon(a.ma5) : "데이터 부족") +
       ", 20일선 " + (a.ma20 ? fmtWon(a.ma20) : "데이터 부족") +
       ", 60일선 " + (a.ma60 ? fmtWon(a.ma60) : "데이터 부족") + "예요.\n" +
       "최근 20일 최고가 " + fmtWon(a.high20) + " · 최저가 " + fmtWon(a.low20) + "이고, 오늘 판정은 「" + a.headline + "」예요." + quoteText(a.quote);
-  if (/팔|들고|보유|어때|괜찮|전망|오를|내릴/.test(q))
-    return "오늘 판정은 「" + a.headline + "」" +
+  if (/팔|들고|보유|어때|괜찮|전망|오를|내릴/.test(q)) {
+    let out = "오늘 판정은 「" + a.headline + "」" +
       (a.actionKind !== "none" ? " — " + (a.actionKind === "sell" ? "매도 " : "매수 ") + a.actionQty + "주" : "") + "예요.\n" +
-      a.actionText + "\n다음 확인 조건: " + a.nextCondition + quoteText(a.quote);
+      a.actionText + "\n다음 확인 조건: " + a.nextCondition;
+    if (a.actionKind === "sell" && a.sellGuide) {
+      out += "\n" + a.sellGuide.priceText + "\n분할매도: " +
+        a.sellGuide.tranches.map((t, i) => (i + 1) + "차 " + t.qty + "주 " + fmtWon(t.price) + " 근처").join(" · ") +
+        ". 다 팔면 판정 패널의 「팔았어」 버튼으로 기록하세요.";
+      if (store.dismissed[sellSignature(v)]) out += "\n다만 이 추천은 「안 팔았어」로 기록해 둔 상태예요.";
+    }
+    return out + quoteText(a.quote);
+  }
   return "지금 " + v.name + "은 현재가 " + fmtWon(snap.price) + " (평단 대비 " + fmtPct(a.retPct) + "), 판정은 「" + a.headline + "」예요.\n" +
     "물타기·손절·익절 가격, 수급, 현금 비중, 차트 흐름처럼 물어보면 이 종목 데이터로 답해드려요.";
 }
@@ -1036,8 +1274,10 @@ function cardHtml(v, expanded) {
         (a.actionKind !== "none" ? " — " + (a.actionKind === "sell" ? "매도 " : "매수 ") + fmtNum(a.actionQty) + "주" : "") + "</p>" +
         '<p class="sm" style="line-height:1.6;margin:.375rem 0 0">' + esc(a.actionText) + "</p>" +
         '<p class="sm dim" style="display:flex;gap:.375rem;align-items:flex-start;line-height:1.6;margin:.5rem 0 0">' +
-        icon("shield", 15) + "<span>" + esc(a.nextCondition) + "</span></p>" + quoteHtml(a.quote) + "</div>" +
+        icon("shield", 15) + "<span>" + esc(a.nextCondition) + "</span></p>" + quoteHtml(a.quote) +
+        sellActionHtml(v) + "</div>" +
         planHtml(a) +
+        tradeHistoryHtml(store.trades.filter((t) => t.holdingId === v.id), "매매 기록") +
         (v.flows.length ? flowPanelHtml(v.flows, snap.marketStatus === "OPEN") : "") +
         chartHtml(v) +
         (lookupError ? '<p class="small warn" style="margin:.75rem 0 0">최근 시세 조회에 실패해 이전 시세를 표시하고 있어요.</p>' : "");
@@ -1117,7 +1357,7 @@ function render() {
   if (views.length === 0) {
     holdingsHtml = '<section class="card" style="margin-top:1.5rem;padding:1.25rem">' +
       '<h1 class="xbold" style="font-size:1.25rem;line-height:1.4;margin:0">보유 종목을 입력하면<br>오늘 차트 기준으로 판정해 드려요</h1>' +
-      '<p class="sm dim" style="line-height:1.6;margin:.5rem 0 0">종목명·종목번호·평단·보유수량을 넣으면, 종목마다 물타기·손절·익절을 어느 가격에 몇 주 하면 되는지 딱 정해서 알려드려요. 돌려 말하지 않습니다. 사세요, 파세요, 하지 마세요로 말해요. 외국인·기관·개인 수급과 그 규모도 보여주고, 종목마다 있는 채팅창에서 물어볼 수도 있어요. 기준은 가장 보수적으로 잡아요.</p>' +
+      '<p class="sm dim" style="line-height:1.6;margin:.5rem 0 0">종목명·종목번호·평단·보유수량을 넣으면, 종목마다 물타기·손절·익절을 어느 가격에 몇 주 하면 되는지 딱 정해서 알려드려요. 돌려 말하지 않습니다. 사세요, 파세요, 하지 마세요로 말해요. 외국인·기관·개인 수급과 그 규모도 보여주고, 종목마다 있는 채팅창에서 물어볼 수도 있어요. 팔라고 할 때는 추천 매도 가격과 분할매도 방법까지 알려주고, 「팔았어 / 안 팔았어」 버튼으로 기록하면 보유수량을 바꿔 남은 수량으로 다시 분석해요. 기준은 가장 보수적으로 잡아요.</p>' +
       '<div style="margin-top:1.25rem">' + holdingFormHtml(null, "종목 추가하고 분석하기") + "</div></section>";
   } else {
     holdingsHtml = '<ul class="plain" style="margin-top:1.25rem;display:grid;gap:.75rem">' +
@@ -1125,6 +1365,12 @@ function render() {
       '<button type="button" id="add-btn" class="btn-accent" style="width:100%;padding:.875rem;font-size:1rem;margin-top:1rem;border-radius:var(--radius)">' +
       icon("plus", 18) + " 종목 추가</button>";
   }
+
+  const orphanTrades = store.trades.filter((t) => !views.some((v) => v.id === t.holdingId));
+  const orphanHtml = orphanTrades.length
+    ? '<section class="card" style="margin-top:1.25rem;padding:.25rem 1.25rem 1.25rem">' +
+      tradeHistoryHtml(orphanTrades, "최근 매도 기록") + "</section>"
+    : "";
 
   $("#app").innerHTML =
     '<section><div style="display:flex;align-items:flex-end;justify-content:space-between;gap:.75rem"><div>' +
@@ -1141,11 +1387,13 @@ function render() {
     portfolioHtml(views, evalSum) +
     glossaryHtml() +
     holdingsHtml +
+    orphanHtml +
     '<footer class="small dim" style="margin-top:2rem;line-height:1.6">' +
     "<p>판단 기준은 하루 단위 차트예요. 최근 흐름이 위로 향하는지, 최근 5일·20일 평균가격 위에 있는지, 오늘 거래된 금액이 평소와 어떤지, 평단보다 얼마나 올랐는지를 봐요. 흐름이 아래로 꺾이면 손절, 수익 구간에서 너무 빨리 오르면 익절, 흐름이 위로 향하는데 잠깐 눌릴 때만 물타기를 권해요. 손실 구간에서는 물타기를 권하지 않아요.</p>" +
     "<p>현금 조언은 전체 자산(주식 평가금액 + 가용 현금) 중 현금 비중 기준이에요. 10% 미만이면 현금을 더 확보하고 물타기를 멈추고, 20~40%면 계획 가격에서만 물타기를 검토하고, 40%를 넘어도 한 번에 다 쓰지 않는 쪽으로 권해요.</p>" +
     "<p>외국인·기관·개인 수급은 장 마감 후 확정되는 데이터예요. 장중에는 전 거래일 확정치가 최신이고, 마감 후 새로고침하면 당일 확정치로 바뀌어요. 시세는 새로고침 시점 기준이에요.</p>" +
-    "<p>입력한 종목·평단·현금·채팅은 이 기기 안에만 저장돼요. 다른 사람에게 앱을 보내도 내 종목은 따라가지 않아요.</p>" +
+    "<p>매도 판정에서 「팔았어」를 누르면 실제로 판 수량·가격만큼 보유수량이 줄고, 가용 현금을 입력해 둔 경우 판 돈이 현금에 더해져요. 매도 기록(판 수량·가격·실현손익)은 기억해 두고, 같은 이유로 또 팔라고 하지 않은 채 남은 수량으로 다시 분석해요. 일부만 팔았으면 남은 매도 수량을 이어서 알려주고, 「안 팔았어」를 누르면 다음 거래일이나 판정이 바뀔 때까지 다시 묻지 않아요. 잘못 눌렀으면 매매 기록의 되돌리기로 복원할 수 있어요.</p>" +
+    "<p>입력한 종목·평단·현금·채팅·매도 기록은 이 기기 안에만 저장돼요. 다른 사람에게 앱을 보내도 내 종목은 따라가지 않아요.</p>" +
     "<p>차트 기반 참고 분석이며 수익을 보장하지 않아요. 실제 주문 전 시세와 수량을 직접 확인해 주세요. 시세 출처: 네이버증권.</p>" +
     "</footer>";
 
@@ -1267,6 +1515,90 @@ function bindHoldingForm(initial, onSaved) {
   });
 }
 
+// 「팔았어」 기록: 보유수량을 실제로 판 만큼 줄이고, 판 돈을 현금(입력해 둔 경우)에
+// 더하고, 매도 기록을 남긴 뒤 남은 수량으로 다시 분석한다. 오류면 문자열을 돌려준다.
+function recordSale(id, soldQty, soldPrice) {
+  const h = store.holdings.find((x) => x.id === id);
+  if (!h) return "종목을 찾지 못했어요.";
+  if (!Number.isInteger(soldQty) || soldQty <= 0) return "판 수량을 1주 이상 적어 주세요.";
+  if (soldQty > h.quantity) return "판 수량이 보유수량 " + fmtNum(h.quantity) + "주보다 많아요. 실제 판 수량만 적어 주세요.";
+  if (!Number.isFinite(soldPrice) || soldPrice <= 0) return "판 가격을 적어 주세요.";
+  const snap = store.snapshots[h.code] || null;
+  const before = snap ? analyze(h, snap) : null;
+  const lsPartial = h.lastSell && h.lastSell.avgPrice === h.avgPrice && h.lastSell.qtyAfter === h.quantity &&
+    h.lastSell.soldQty < h.lastSell.recommendedQty ? h.lastSell : null;
+  const recommendedQty = lsPartial ? lsPartial.recommendedQty
+    : before && before.actionKind === "sell" ? before.actionQty : soldQty;
+  const cumulativeSold = (lsPartial ? lsPartial.soldQty : 0) + soldQty;
+  const qtyBefore = h.quantity;
+  const qtyAfter = qtyBefore - soldQty;
+  const proceeds = soldPrice * soldQty;
+  const realized = (soldPrice - h.avgPrice) * soldQty;
+  const cashAdded = store.cash !== null ? proceeds : 0;
+  const trade = {
+    id: store.nextTradeId++, holdingId: h.id, code: h.code, name: h.name,
+    avgPrice: h.avgPrice, soldQty, price: soldPrice, proceeds, realized, cashAdded,
+    qtyBefore, qtyAfter, recommendedQty, cumulativeSold,
+    verdict: lsPartial ? lsPartial.verdict : before ? before.verdict : "",
+    headline: lsPartial ? lsPartial.headline : before ? before.headline : "",
+    at: new Date().toISOString(),
+    prevLastSell: h.lastSell ? JSON.parse(JSON.stringify(h.lastSell)) : null,
+  };
+  store.trades.push(trade);
+  if (cashAdded > 0) store.cash += cashAdded;
+  h.quantity = qtyAfter;
+  h.lastSell = {
+    at: trade.at, tradingDate: before ? before.tradingDate : null,
+    verdict: trade.verdict, headline: trade.headline,
+    recommendedQty, soldQty: cumulativeSold, price: soldPrice,
+    avgPrice: h.avgPrice, qtyBefore: lsPartial ? lsPartial.qtyBefore : qtyBefore, qtyAfter,
+    realized: (lsPartial ? lsPartial.realized : 0) + realized,
+    nextCondition: before ? before.nextCondition : lsPartial ? lsPartial.nextCondition : "",
+    triggerPrice: before ? before.remainTrigger : lsPartial ? lsPartial.triggerPrice : null,
+  };
+  Object.keys(store.dismissed).forEach((k) => { if (k.indexOf(id + "|") === 0) delete store.dismissed[k]; });
+  ui.sellFormId = null; ui.sellError = "";
+  if (qtyAfter <= 0) {
+    store.holdings = store.holdings.filter((x) => x.id !== id);
+    if (ui.expandedId === id) { ui.expandedTouched = false; ui.expandedId = null; }
+  } else {
+    ui.expandedTouched = true; ui.expandedId = id;
+    if (snap) {
+      const after = analyze(h, snap);
+      if (!store.chats[id]) store.chats[id] = [];
+      store.chats[id].push({ role: "assistant", content:
+        "기록했어요. " + soldQty + "주를 " + fmtWon(soldPrice) + "에 팔아서 실현손익 " +
+        (realized > 0 ? "+" : "") + fmtWon(realized) + ", 보유는 " + qtyBefore + "주 → " + qtyAfter + "주가 됐어요." +
+        (cashAdded > 0 ? " 판 돈 " + fmtWon(cashAdded) + "은 가용 현금에 더했어요." : "") +
+        "\n남은 " + qtyAfter + "주로 다시 분석하면 「" + after.headline + "」예요. " + after.actionText +
+        "\n다음 확인 조건: " + after.nextCondition });
+    }
+  }
+  saveStore(); render();
+  return null;
+}
+function undoTrade(tradeId) {
+  const trade = store.trades.find((t) => t.id === tradeId);
+  if (!trade) return;
+  const latest = store.trades.filter((t) => t.holdingId === trade.holdingId)
+    .sort((x, y) => y.id - x.id)[0];
+  if (!latest || latest.id !== trade.id) return; // 가장 최근 기록만 되돌린다
+  let h = store.holdings.find((x) => x.id === trade.holdingId);
+  if (h) {
+    h.quantity += trade.soldQty;
+    h.lastSell = trade.prevLastSell || null;
+  } else {
+    h = { id: trade.holdingId, name: trade.name, code: trade.code, avgPrice: trade.avgPrice,
+      quantity: trade.soldQty, lastSell: trade.prevLastSell || null };
+    store.holdings.push(h);
+  }
+  if (trade.cashAdded > 0 && store.cash !== null) store.cash = Math.max(0, store.cash - trade.cashAdded);
+  store.trades = store.trades.filter((t) => t.id !== trade.id);
+  ui.expandedTouched = true; ui.expandedId = h.id;
+  ui.sellFormId = null; ui.sellError = "";
+  saveStore(); render();
+}
+
 function bindEvents(views, evalSum) {
   const refreshBtn = $("#refresh-btn");
   if (refreshBtn) refreshBtn.addEventListener("click", refreshQuotes);
@@ -1333,6 +1665,44 @@ function bindEvents(views, evalSum) {
     ui.confirmDeleteId = null;
     if (ui.expandedId === id) { ui.expandedTouched = false; ui.expandedId = null; }
     saveStore(); render();
+  }));
+
+  const openSellForm = (btn) => {
+    ui.sellFormId = Number(btn.dataset.id);
+    ui.sellDraftQty = btn.dataset.qty || "";
+    ui.sellDraftPrice = btn.dataset.price || "";
+    ui.sellError = "";
+    render();
+    const el = $("#sell-qty-" + ui.sellFormId);
+    if (el) el.focus();
+  };
+  document.querySelectorAll(".sell-done-btn").forEach((btn) => btn.addEventListener("click", () => openSellForm(btn)));
+  document.querySelectorAll(".sell-reopen-btn").forEach((btn) => btn.addEventListener("click", () => {
+    delete store.dismissed[btn.dataset.sig];
+    saveStore();
+    openSellForm(btn);
+  }));
+  document.querySelectorAll(".sell-skip-btn").forEach((btn) => btn.addEventListener("click", () => {
+    store.dismissed[btn.dataset.sig] = Date.now();
+    ui.sellFormId = null; ui.sellError = "";
+    saveStore(); render();
+  }));
+  document.querySelectorAll(".sell-cancel").forEach((btn) => btn.addEventListener("click", () => {
+    ui.sellFormId = null; ui.sellError = "";
+    render();
+  }));
+  document.querySelectorAll(".sell-form").forEach((form) => form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const id = Number(form.dataset.id);
+    const qty = Number((($(".sell-qty-input", form) || {}).value || "").replace(/,/g, ""));
+    const price = Number((($(".sell-price-input", form) || {}).value || "").replace(/,/g, ""));
+    ui.sellDraftQty = String(($(".sell-qty-input", form) || {}).value || "");
+    ui.sellDraftPrice = String(($(".sell-price-input", form) || {}).value || "");
+    const err = recordSale(id, qty, price);
+    if (err) { ui.sellError = err; ui.sellFormId = id; render(); }
+  }));
+  document.querySelectorAll(".trade-undo").forEach((btn) => btn.addEventListener("click", () => {
+    undoTrade(Number(btn.dataset.tradeId));
   }));
 
   const sendChat = (id, text) => {
