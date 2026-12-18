@@ -109,6 +109,16 @@
       .trade-preview{margin-top:.75rem;background:var(--surface-2);border-radius:.75rem;padding:.625rem .875rem;font-size:.875rem;line-height:1.65}
       .manual-trade{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-top:.875rem}
       .manual-trade .btn-line{padding:.5rem .875rem;font-size:.875rem}
+      .lesson{margin-top:1.25rem;background:var(--surface-2);border-radius:var(--radius);padding:1rem}
+      .lesson-label{display:inline-block;border-radius:999px;background:var(--surface);border:1px solid var(--border);padding:.125rem .625rem;font-size:.75rem;font-weight:800}
+      .lesson p{line-height:1.65}
+      .lesson-list{margin-top:.75rem;background:var(--surface);border-radius:.75rem;padding:0 1rem}
+      .lesson-row{display:grid;grid-template-columns:10rem 1fr;gap:.75rem;padding:.75rem 0}
+      .lesson-row+.lesson-row{border-top:1px solid var(--border)}
+      .lesson-term{font-weight:800;font-size:.875rem;line-height:1.5}
+      .lesson-value{display:inline-block;margin-top:.25rem;border-radius:999px;background:var(--surface-2);padding:.125rem .5rem;font-size:.75rem;font-weight:700;color:var(--dim);white-space:normal}
+      .tone-dot{display:inline-block;width:.5rem;height:.5rem;border-radius:999px;margin-right:.375rem;vertical-align:1px}
+      @media(max-width:560px){.lesson-row{grid-template-columns:1fr;gap:.25rem}.lesson-value{margin-top:.125rem}}
     </style>
   </head>
   <body>
@@ -456,6 +466,414 @@ function buildBuyGuide(o) {
   return { recommendedPrice, priceText, tranches, note };
 }
 
+// ---------- 강사 해설: 지표는 전문 용어로, 뜻은 쉽게 ----------
+// 판정 규칙은 그대로 두고, 종목마다 실제 숫자로 "왜 그렇게 봤는지"와
+// 이전 흐름을 풀어 설명한다. 문장 틀은 종목·날짜·판정으로 고정해 골라서
+// 종목마다 다르게 읽히되, 새로고침할 때마다 말이 바뀌지는 않는다.
+function hashSeed(str) {
+  let h = 2166136261;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  h ^= h >>> 16; h = Math.imul(h, 2246822519); h ^= h >>> 13;
+  return Math.abs(h);
+}
+const pickVariant = (seed, arr) => arr[seed % arr.length];
+// 숫자 뒤 조사: 0·3·6으로 끝나면 "으로", 나머지는 "로" (예: RSI 76으로, RSI 17로)
+const numRo = (n) => ([0, 3, 6].indexOf(Math.abs(Math.round(n)) % 10) >= 0 ? "으로" : "로");
+const lessonDateLabel = (date) => {
+  const p = String(date || "").split("-");
+  return p.length === 3 ? Number(p[1]) + "월 " + Number(p[2]) + "일" : "";
+};
+function emaSeries(values, period) {
+  const out = new Array(values.length).fill(null);
+  if (values.length < period) return out;
+  let ema = sma(values, period, period);
+  out[period - 1] = ema;
+  const k = 2 / (period + 1);
+  for (let i = period; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+    out[i] = ema;
+  }
+  return out;
+}
+function rsiValue(closes, period) {
+  const p = period || 14;
+  if (closes.length <= p) return null;
+  let gain = 0, loss = 0;
+  for (let i = 1; i <= p; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff > 0) gain += diff; else loss -= diff;
+  }
+  gain /= p; loss /= p;
+  for (let i = p + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    gain = (gain * (p - 1) + Math.max(diff, 0)) / p;
+    loss = (loss * (p - 1) + Math.max(-diff, 0)) / p;
+  }
+  if (loss === 0) return 100;
+  return 100 - 100 / (1 + gain / loss);
+}
+function macdValues(closes) {
+  if (closes.length < 35) return null;
+  const ema12 = emaSeries(closes, 12), ema26 = emaSeries(closes, 26);
+  const macdLine = closes.map((_, i) => (ema12[i] !== null && ema26[i] !== null ? ema12[i] - ema26[i] : null));
+  const start = macdLine.findIndex((v) => v !== null);
+  if (start < 0) return null;
+  const signalTail = emaSeries(macdLine.slice(start), 9);
+  const histAt = (i) => {
+    const s = signalTail[i - start];
+    return macdLine[i] !== null && s !== null && s !== undefined ? macdLine[i] - s : null;
+  };
+  const last = closes.length - 1;
+  const hist = histAt(last), histPrev = histAt(last - 1), hist5 = histAt(last - 5);
+  if (hist === null) return null;
+  return { macd: macdLine[last], hist, histPrev, hist5 };
+}
+function retOverDays(closes, days) {
+  const last = closes.length - 1;
+  if (last - days < 0 || closes[last - days] <= 0) return null;
+  return (closes[last] / closes[last - days] - 1) * 100;
+}
+function extremeBar(bars, days, key, isMax) {
+  const slice = bars.slice(-days);
+  let best = null;
+  slice.forEach((b) => {
+    if (!best || (isMax ? b[key] > best[key] : b[key] < best[key])) best = b;
+  });
+  return best ? { value: best[key], date: best.date } : null;
+}
+
+function buildLesson(o) {
+  const bars = o.bars, closes = o.closes, price = o.price;
+  const seed = hashSeed(o.code + "|" + (o.tradingDate || "") + "|" + o.verdict);
+  const ret5 = o.ret5, ret20 = o.ret20;
+  const ret60 = retOverDays(closes, 60);
+  const high60 = extremeBar(bars, 60, "high", true);
+  const low60 = extremeBar(bars, 60, "low", false);
+  const fromHigh60 = high60 && high60.value > 0 ? (price / high60.value - 1) * 100 : null;
+  const fromLow60 = low60 && low60.value > 0 ? (price / low60.value - 1) * 100 : null;
+  const ma20Prev5 = sma(closes, 20, closes.length - 5);
+  const ma20Slope = o.ma20 !== null && ma20Prev5 ? (o.ma20 / ma20Prev5 - 1) * 100 : null;
+  // 최근 15일 안에 5일선·20일선이 엇갈린 날(골든크로스/데드크로스)
+  let cross = null;
+  for (let i = closes.length - 1; i >= Math.max(21, closes.length - 15); i--) {
+    const diffNow = sma(closes, 5, i + 1) - sma(closes, 20, i + 1);
+    const diffPrev = sma(closes, 5, i) - sma(closes, 20, i);
+    if (diffPrev <= 0 && diffNow > 0) { cross = { type: "골든크로스", daysAgo: closes.length - 1 - i }; break; }
+    if (diffPrev >= 0 && diffNow < 0) { cross = { type: "데드크로스", daysAgo: closes.length - 1 - i }; break; }
+  }
+  let streak = 0, streakUp = null;
+  for (let i = closes.length - 1; i >= 1; i--) {
+    const up = closes[i] > closes[i - 1], down = closes[i] < closes[i - 1];
+    if (!up && !down) break;
+    if (streakUp === null) streakUp = up;
+    if (up !== streakUp) break;
+    streak += 1;
+  }
+  let upDays10 = 0, counted10 = 0;
+  for (let i = Math.max(1, closes.length - 10); i < closes.length; i++) {
+    counted10 += 1;
+    if (closes[i] > closes[i - 1]) upDays10 += 1;
+  }
+  const rsi = rsiValue(closes, 14);
+  const macd = macdValues(closes);
+  const macdHistPct = macd && price > 0 ? (macd.hist / price) * 100 : null;
+  const macdGrowing = macd && macd.histPrev !== null ? Math.abs(macd.hist) > Math.abs(macd.histPrev) : null;
+  const todayBar = bars[bars.length - 1] || null;
+  const dayRange = todayBar ? todayBar.high - todayBar.low : 0;
+  const closePos = todayBar && dayRange > 0 ? (price - todayBar.low) / dayRange : null;
+  const flows = o.flows || [];
+  const fForeign = flows.length ? flowStats(flows, "foreign") : null;
+  const fInst = flows.length ? flowStats(flows, "institution") : null;
+  const flowLatest = flows.length ? flows[flows.length - 1] : null;
+  const bigCum5 = fForeign && fInst ? fForeign.cum5 + fInst.cum5 : null;
+
+  // ----- 이전 흐름 이야기 -----
+  const historyParts = [];
+  if (ret60 !== null) {
+    let longRead;
+    if (ret60 >= 15 && ret20 !== null && ret20 < 0) longRead = "긴 흐름은 크게 올랐는데 최근 한 달은 숨을 고르는 구간이에요";
+    else if (ret60 >= 15) longRead = "긴 흐름 자체가 위쪽으로 서 있는 종목이에요";
+    else if (ret60 <= -15 && ret5 !== null && ret5 > 0) longRead = "길게 내린 뒤 최근에 반등을 시도하는 중이에요";
+    else if (ret60 <= -15) longRead = "긴 흐름이 아래쪽으로 기울어 있어, 반등이 나와도 위에서 팔려는 사람이 많을 수 있어요";
+    else if (Math.abs(ret60) < 5) longRead = "석 달째 큰 방향 없이 옆으로 기는 구간이에요";
+    else longRead = ret60 > 0 ? "긴 흐름은 완만하게 위쪽이에요" : "긴 흐름은 완만하게 아래쪽이에요";
+    historyParts.push("최근 60거래일(약 3개월)로 보면 " + fmtWon(closes[closes.length - 61]) + "에서 " +
+      fmtWon(price) + "으로 " + pct(ret60) + " 움직였어요. " + longRead + ".");
+  } else if (ret20 !== null) {
+    historyParts.push("최근 20거래일(약 한 달)로 보면 " + pct(ret20) + " 움직여 지금 " + fmtWon(price) + "예요.");
+  }
+  if (high60 && low60 && fromHigh60 !== null && fromLow60 !== null) {
+    const placeRead = fromHigh60 >= -2 ? "고점 근처에서 버티는 중이라, 위로 뚫으면 새 구간이 열리고 밀리면 차익 매물이 나올 수 있는 자리예요"
+      : fromHigh60 <= -25 ? "고점에서 꽤 내려온 자리라 싸 보이지만, 그만큼 추세가 상했다는 뜻이기도 해요"
+      : fromLow60 <= 5 ? "저점 근처까지 내려온 자리라, 여기서 버티는지가 반등의 첫 시험이에요"
+      : fromHigh60 >= -8 ? "고점에서 조금 내려온 자리라, 눌림인지 꺾임인지는 20일선 위에서 버티는지가 갈라요"
+      : "고점과 저점 사이 중간쯤이라, 어느 쪽 선을 먼저 넘는지가 중요해요";
+    historyParts.push("그 사이 가장 높았던 건 " + lessonDateLabel(high60.date) + " " + fmtWon(high60.value) +
+      ", 가장 낮았던 건 " + lessonDateLabel(low60.date) + " " + fmtWon(low60.value) + "예요. 지금은 고점보다 " +
+      Math.abs(fromHigh60).toFixed(1) + "% 아래, 저점보다 " + fromLow60.toFixed(1) + "% 위예요. " + placeRead + ".");
+  }
+  const recentBits = [];
+  if (ret5 !== null) recentBits.push("최근 5일은 " + pct(ret5));
+  if (ret20 !== null) recentBits.push("20일은 " + pct(ret20));
+  if (recentBits.length) {
+    let recent = recentBits.join(", ") + "예요";
+    if (counted10 >= 5) recent += upDays10 === 0 ? ". 최근 " + counted10 + "일 동안 하루도 오르지 못했어요"
+      : upDays10 === counted10 ? ". 최근 " + counted10 + "일 전부 올랐어요"
+      : ". 최근 " + counted10 + "일 중 " + upDays10 + "일이 올랐어요";
+    if (streak >= 3) recent += ". 지금은 " + streak + "일 연속 " + (streakUp ? "상승" : "하락") + " 중이라" +
+      (streakUp ? " 힘이 붙었지만 단기 과열도 같이 봐야 해요" : " 파는 힘이 이어지고 있어요");
+    historyParts.push(recent + ".");
+  }
+  if (cross) {
+    historyParts.push((cross.daysAgo === 0 ? "오늘" : cross.daysAgo + "거래일 전") + "에 5일선이 20일선을 " +
+      (cross.type === "골든크로스" ? "위로 뚫는 골든크로스" : "아래로 뚫는 데드크로스") + "가 나왔어요. " +
+      (cross.type === "골든크로스"
+        ? "짧은 흐름이 긴 흐름을 이기기 시작했다는 신호라, 눌릴 때 사는 쪽에 무게가 실려요."
+        : "짧은 흐름이 긴 흐름에 지기 시작했다는 신호라, 반등해도 20일선에서 막힐 수 있어요."));
+  }
+  const history = historyParts.join(" ");
+
+  // ----- 지표 하나씩 -----
+  const indicators = [];
+  const arrangement = o.upTrend ? "정배열" : o.downTrend ? "역배열" : "엇갈림";
+  const trendAnalogy = pickVariant(seed, [
+    "이동평균은 최근 며칠 가격의 평균이라, 반 평균 점수처럼 요즘 이 종목이 잘하고 있는지를 보여줘요.",
+    "이동평균은 최근 며칠 가격의 평균이에요. 강물의 방향이라고 보면 돼요. 물이 위쪽으로 흐르면 헤엄치기 쉽고, 거슬러 가면 힘만 들어요.",
+  ]);
+  let trendRead;
+  if (o.upTrend) trendRead = "짧은 평균(5일선)이 긴 평균(20일선·60일선) 위에 차례로 얹힌 정배열이라, 최근에 산 사람들이 이기고 있는 모양이에요. 이런 모양에서는 눌림이 매수 기회가 되는 경우가 많아요.";
+  else if (o.downTrend) trendRead = "짧은 평균이 긴 평균 아래로 내려앉은 역배열이라, 최근에 산 사람들이 물려 있는 모양이에요. 반등하면 본전이다 하고 팔려는 사람이 나와서 오름이 쉽게 막혀요.";
+  else trendRead = "평균선들이 서로 엇갈렸다는 건 방향 투표가 갈렸다는 뜻이에요. 가격이 20일선을 확실히 넘고 버티는지, 아래로 밀리는지가 다음 방향을 정해요.";
+  if (ma20Slope !== null && Math.abs(ma20Slope) >= 0.3)
+    trendRead += " 20일선 자체도 5일 전보다 " + pct(ma20Slope) + " " + (ma20Slope > 0 ? "올라가 있어 중간 흐름의 기울기는 위쪽이에요." : "내려가 있어 중간 흐름의 기울기는 아래쪽이에요.");
+  indicators.push({
+    term: "추세 · 이동평균 배열",
+    value: arrangement + (cross ? " · " + (cross.daysAgo === 0 ? "오늘 " : cross.daysAgo + "일 전 ") + cross.type : ""),
+    tone: o.upTrend ? "good" : o.downTrend ? "bad" : "neutral",
+    plain: "5일선 " + (o.ma5 ? fmtWon(o.ma5) : "데이터 부족") + ", 20일선 " + (o.ma20 ? fmtWon(o.ma20) : "데이터 부족") +
+      ", 60일선 " + (o.ma60 ? fmtWon(o.ma60) : "데이터 부족") + "예요. " + trendAnalogy + " " + trendRead,
+  });
+
+  if (o.distMa20 !== null && o.distMa20 !== undefined) {
+    const distPct = o.distMa20 * 100;
+    const rangePct = Math.round(o.rangePos * 100);
+    let placeRead;
+    if (distPct >= 8) placeRead = "평균에서 많이 벌어진 자리라, 좋은 종목이어도 평균 쪽으로 되돌아오는 눌림이 나올 수 있어요. 여기서 더 사면 비싸게 사는 겁니다.";
+    else if (distPct >= 3) placeRead = "평균 위에 있지만 아직 과하게 벌어지진 않았어요. 흐름은 위쪽인데, 새로 사기엔 조금 비싼 자리예요.";
+    else if (distPct >= 0) placeRead = "평균 바로 위, 흐름은 살아 있는데 자리도 비싸지 않은 구간이에요. 눌림 매수를 노리기 좋은 자리예요.";
+    else if (distPct >= -3) placeRead = "평균을 살짝 밑돈 자리예요. 이 선 위로 빨리 회복하면 단순 눌림이고, 못 회복하면 꺾임으로 봐야 해요.";
+    else if (distPct >= -8) placeRead = "평균 아래로 꽤 밀린 자리예요. 싸 보이지만, 평균 아래에서는 파는 사람이 이기고 있다는 뜻이라 확인 없이 사면 안 돼요.";
+    else placeRead = "평균에서 크게 떨어진 자리예요. 반등이 나올 수 있는 거리지만, 떨어지는 칼날일 수도 있어 선 회복을 먼저 확인해야 해요.";
+    indicators.push({
+      term: "자리 · 이격도",
+      value: "20일선 대비 " + pct(distPct) + " · 20일 범위 상위 " + rangePct + "%",
+      tone: Math.abs(distPct) >= 8 ? "warn" : distPct >= 0 ? "good" : "bad",
+      plain: pickVariant(seed + 1, [
+        "이격도는 현재가가 20일 평균에서 얼마나 떨어졌는지예요. 고무줄처럼 너무 늘어나면 평균 쪽으로 되돌아오려는 힘이 생겨요.",
+        "이격도는 현재가와 20일 평균 사이의 거리예요. 줄다리기에서 한쪽으로 너무 끌려가면, 반대쪽으로 당기는 힘이 커지는 것과 비슷해요.",
+      ]) + " 지금은 20일선보다 " + Math.abs(distPct).toFixed(1) + "% " + (distPct >= 0 ? "위" : "아래") +
+        "이고, 최근 20일 범위(최고 " + fmtWon(o.high20) + " · 최저 " + fmtWon(o.low20) + ")에서는 상위 " + rangePct + "% 자리예요. " + placeRead,
+    });
+  }
+
+  if (rsi !== null) {
+    let rsiRead, rsiTone;
+    if (rsi >= 75) { rsiRead = "열이 많이 오른 상태예요. 좋은 종목이어도 잠깐 식을 수 있어, 여기서 더 사면 꼭지에서 살 위험이 커요. 수익이 있으면 일부 챙길 자리예요."; rsiTone = "warn"; }
+    else if (rsi >= 70) { rsiRead = "과열 구간에 들어왔어요. 오름이 이어질 수도 있지만, 새로 사기보다 챙길 준비를 할 자리예요."; rsiTone = "warn"; }
+    else if (rsi >= 55) { rsiRead = "힘이 세지만 아직 과열은 아니에요. 달리는 속도가 빠른데 숨은 아직 괜찮은 상태라, 흐름을 타기 좋은 구간이에요."; rsiTone = "good"; }
+    else if (rsi >= 45) { rsiRead = "힘이 어느 쪽으로도 기울지 않은 중립 구간이에요. 다음 방향은 가격 선을 넘는 쪽으로 정해질 가능성이 커요."; rsiTone = "neutral"; }
+    else if (rsi >= 30) { rsiRead = "힘이 약해진 구간이에요. 싸 보일 수 있지만 약한 데는 이유가 있을 때가 많아, 반등 신호를 확인하고 움직여야 해요."; rsiTone = "bad"; }
+    else { rsiRead = "과매도 구간이라 너무 많이 팔렸다는 신호예요. 반등이 나올 수 있지만, 떨어지는 칼날일 수도 있어 선 회복 확인이 먼저예요."; rsiTone = "warn"; }
+    indicators.push({
+      term: "힘 · RSI(14)",
+      value: "RSI " + Math.round(rsi),
+      tone: rsiTone,
+      plain: pickVariant(seed + 2, [
+        "RSI는 최근 14일 동안 오른 힘과 내린 힘의 비율을 0~100으로 나타낸 체온계예요. 70을 넘으면 과열, 30 아래면 과매도로 봐요.",
+        "RSI는 최근 14일 동안 산 힘과 판 힘 중 어느 쪽이 셌는지를 0~100으로 보여줘요. 유치원 줄다리기에서 어느 반이 더 세게 당겼는지 재는 것과 비슷해요.",
+      ]) + " 지금은 " + Math.round(rsi) + "예요. " + rsiRead,
+    });
+  }
+
+  if (macd && macdHistPct !== null) {
+    const histUp = macd.hist > 0;
+    let macdRead;
+    if (histUp && macdGrowing) macdRead = "막대가 양수이면서 커지고 있어, 위쪽으로 속도가 붙는 중이에요. 눌려도 다시 오를 힘이 남아 있다는 뜻이에요.";
+    else if (histUp) macdRead = "막대는 양수지만 줄어들고 있어, 위쪽 속도가 느려지는 중이에요. 오름이 꺾이는 건 아니지만 힘은 빠지고 있어요.";
+    else if (!histUp && macdGrowing) macdRead = "막대가 음수이면서 커지고 있어, 아래쪽으로 속도가 붙는 중이에요. 반등이 나와도 힘이 약할 수 있어 조심해야 해요.";
+    else macdRead = "막대는 음수지만 줄어들고 있어, 아래쪽 속도가 느려지는 중이에요. 바닥을 다지는 과정일 수 있지만, 양수로 돌아서기 전에는 확인이 안 된 거예요.";
+    indicators.push({
+      term: "속도 · MACD",
+      value: "히스토그램 " + pct(macdHistPct, 2) + (macdGrowing === null ? "" : macdGrowing ? " · 커지는 중" : " · 줄어드는 중"),
+      tone: histUp ? "good" : "bad",
+      plain: pickVariant(seed + 3, [
+        "MACD는 단기 평균과 장기 평균의 간격으로 속도가 붙는지를 봐요. 자동차 속도계라고 생각하면 돼요. 막대(히스토그램)가 양수면 위쪽 속도, 음수면 아래쪽 속도가 붙은 거예요.",
+        "MACD는 짧은 흐름과 긴 흐름의 간격을 재는 지표예요. 자전거 페달을 더 세게 밟는지, 힘을 빼는지를 보는 것과 비슷해요.",
+      ]) + " " + macdRead,
+    });
+  }
+
+  {
+    const moneyBits = [];
+    let moneyTone = "neutral";
+    if (o.valueRatio !== null && o.valueRatio !== undefined) {
+      const vr = o.valueRatio;
+      const downDay = o.changePct < 0;
+      let vrRead;
+      if (vr >= 1.8 && downDay) { vrRead = "떨어지는 날 돈이 몰렸다는 건 급하게 파는 사람이 많다는 뜻이라 조심해야 해요."; moneyTone = "bad"; }
+      else if (vr >= 1.8) { vrRead = "오르는 날 돈이 몰렸다는 건 사려는 힘이 실제로 붙었다는 확인이에요."; moneyTone = "good"; }
+      else if (vr <= 0.7 && downDay) { vrRead = "내리는데 거래가 조용하다는 건 급하게 파는 사람이 없다는 뜻이라, 단순 눌림일 가능성이 커요."; moneyTone = "good"; }
+      else if (vr <= 0.7) { vrRead = "거래가 조용한 상승이라 힘이 약할 수 있어요. 돈이 붙는지를 같이 봐야 해요."; moneyTone = "neutral"; }
+      else vrRead = "평소 수준이라 특별히 몰린 건 아니에요.";
+      moneyBits.push("오늘 거래된 금액은 평소(최근 20일 평균)의 " + vr.toFixed(1) + "배예요" +
+        (o.marketOpen ? " (장중이라 마감까지 더 늘어날 수 있어요)" : "") + ". " + vrRead);
+    }
+    if (fForeign && fInst && flowLatest) {
+      const flowBit = (label, s) => label + "은 최근 5일 누적 " + (s.cum5 >= 0 ? "순매수 " : "순매도 ") + fmtQty(s.cum5) +
+        " (약 " + fmtFlowAmount(s.cum5Amount) + ")" + (s.streak >= 3 ? ", " + s.streak + "일 연속 " + (s.streakBuy ? "사는" : "파는") + " 중" : "");
+      moneyBits.push(lessonDateLabel(flowLatest.date) + " 확정 수급으로 보면 " + flowBit("외국인", fForeign) + ", " +
+        flowBit("기관", fInst) + "이에요. 큰손 장바구니가 어느 쪽으로 기울었는지를 보는 건데, " +
+        (bigCum5 > 0 ? "큰손이 사는 쪽이라 가격을 받쳐 주는 힘이 있어요." :
+         bigCum5 < 0 ? "큰손이 파는 쪽이라 개인이 받아내도 밀리기 쉬운 구도예요." : "큰손 방향이 뚜렷하지 않아요."));
+      if (bigCum5 > 0 && moneyTone === "neutral") moneyTone = "good";
+      if (bigCum5 < 0 && moneyTone === "neutral") moneyTone = "bad";
+    }
+    if (moneyBits.length) {
+      indicators.push({
+        term: "돈의 움직임 · 거래대금·수급",
+        value: o.valueRatio !== null && o.valueRatio !== undefined
+          ? "거래대금 평소의 " + o.valueRatio.toFixed(1) + "배" + (flowLatest ? " · 수급 " + lessonDateLabel(flowLatest.date) + " 확정" : "")
+          : "수급 " + lessonDateLabel(flowLatest.date) + " 확정",
+        tone: moneyTone,
+        plain: "거래대금은 그날 오간 돈의 크기예요. 시장 골목에 사람이 몰리면 무슨 일이 있는 것처럼, 평소보다 몰리면 누군가 급하게 사고판다는 뜻이에요. " + moneyBits.join(" "),
+      });
+    }
+  }
+
+  if (closePos !== null && (closePos >= 0.75 || closePos <= 0.25) && todayBar) {
+    const upperTail = dayRange > 0 ? (todayBar.high - price) / dayRange : 0;
+    const lowerTail = dayRange > 0 ? (price - todayBar.low) / dayRange : 0;
+    indicators.push({
+      term: "오늘 자리 · 종가 위치",
+      value: "오늘 범위 상위 " + Math.round(closePos * 100) + "%",
+      tone: closePos >= 0.75 ? "good" : "bad",
+      plain: "오늘 고가 " + fmtWon(todayBar.high) + ", 저가 " + fmtWon(todayBar.low) + " 사이에서 지금 가격은 " +
+        (closePos >= 0.75 ? "위쪽" : "아래쪽") + "에 있어요. 하루 싸움에서 누가 이겼는지를 보여주는 자리예요. " +
+        (closePos >= 0.75
+          ? "위쪽에서 마감 쪽이면 사려는 사람이 끝까지 이긴 날이라 다음 날도 힘이 이어질 수 있어요."
+          : "아래쪽에서 마감 쪽이면 파는 사람이 이긴 날이라, 반등을 기대하기 전에 버티는지를 봐야 해요.") +
+        (upperTail >= 0.4 ? " 고가에서 밀려 내려온 윗꼬리가 길어, 위에서는 팔려는 사람이 많았다는 점도 같이 봐야 해요." :
+         lowerTail >= 0.4 ? " 저가에서 끌어올린 아래꼬리가 길어, 아래에서는 사려는 사람이 받쳐 줬다는 점은 나쁘지 않아요." : ""),
+    });
+  }
+
+  // ----- 신호 모으기와 결론 -----
+  const posSignals = [], negSignals = [], heatSignals = [];
+  if (o.upTrend) posSignals.push("평균선 배열이 위쪽(정배열)인 점");
+  if (o.downTrend) negSignals.push("평균선 배열이 아래쪽(역배열)인 점");
+  if (o.ma20 !== null && price >= o.ma20 && ma20Slope !== null && ma20Slope > 0.3)
+    posSignals.push("20일선이 위로 기울며 가격을 받쳐 주는 점");
+  if (o.ma20 !== null && price < o.ma20) negSignals.push("가격이 20일선 아래로 밀린 점");
+  if (rsi !== null && rsi >= 55 && rsi < 70) posSignals.push("RSI가 " + Math.round(rsi) + numRo(rsi) + " 강하지만 과열은 아닌 점");
+  if (rsi !== null && rsi < 45 && rsi >= 30) negSignals.push("RSI가 " + Math.round(rsi) + numRo(rsi) + " 힘이 약해진 점");
+  if (rsi !== null && rsi >= 70) heatSignals.push("RSI가 " + Math.round(rsi) + numRo(rsi) + " 과열 구간인 점");
+  if (macd && macd.hist > 0 && macdGrowing) posSignals.push("MACD 막대가 커지며 위쪽 속도가 붙는 점");
+  if (macd && macd.hist < 0 && macdGrowing) negSignals.push("MACD 막대가 커지며 아래쪽 속도가 붙는 점");
+  if (macd && macd.hist < 0 && macdGrowing === false) posSignals.push("MACD 음수 막대가 줄어들며 하락 속도가 느려지는 점");
+  if (bigCum5 !== null && bigCum5 > 0) posSignals.push("최근 5일 외국인·기관이 함께 사들인 수급");
+  if (bigCum5 !== null && bigCum5 < 0) negSignals.push("최근 5일 외국인·기관이 함께 판 수급");
+  if (o.valueRatio !== null && o.valueRatio !== undefined && o.valueRatio >= 1.8 && o.changePct < 0)
+    negSignals.push("떨어지는 날 거래대금이 평소의 " + o.valueRatio.toFixed(1) + "배로 몰린 점");
+  if (o.valueRatio !== null && o.valueRatio !== undefined && o.valueRatio >= 1.8 && o.changePct >= 0)
+    posSignals.push("오르는 날 거래대금이 평소의 " + o.valueRatio.toFixed(1) + "배로 몰린 점");
+  if (o.distMa5 !== null && o.distMa5 !== undefined && o.distMa5 >= 0.07)
+    heatSignals.push("5일선에서 " + (o.distMa5 * 100).toFixed(1) + "%나 벌어져 단기간에 너무 빨리 오른 점");
+  if (o.rangePos >= 0.9) heatSignals.push("최근 20일 범위 맨 위쪽 자리인 점");
+  if (ret5 !== null && ret5 >= 10) heatSignals.push("최근 5일만 " + pct(ret5) + " 오른 점");
+  if (rsi !== null && rsi < 30) posSignals.push("RSI가 " + Math.round(rsi) + numRo(rsi) + " 과매도라 반등이 나올 수 있는 점");
+  if (fromLow60 !== null && fromLow60 <= 5) posSignals.push("60일 저점 근처라 더 밀리면 싸게 사는 사람이 나올 수 있는 점");
+
+  const enumerate = (arr) => arr.length <= 1
+    ? (arr[0] || "") + "."
+    : arr.slice(0, 3).map((s, i) => ["첫째", "둘째", "셋째"][i] + ", " + s).join(". ") + ".";
+  const opening = pickVariant(seed + 4, [
+    "자, 숫자를 모아 보면 그림이 보여요. ",
+    "하나씩 놓고 보면 결론은 이쪽이에요. ",
+    "정리하면 이래요. ",
+  ]);
+  const caveat = pickVariant(seed + 5, [
+    "지표는 미래를 맞히는 게 아니라 지금 힘의 방향을 보여줘요. 그래서 선을 정해 두고, 깨지면 판단을 바꾸는 거예요.",
+    "물론 지표가 항상 맞는 건 아니에요. 그래서 한 번에 다 걸지 않고 나눠서 움직이는 거예요.",
+    "어느 지표 하나만 보고 정한 게 아니라, 여러 개가 같은 방향을 가리킬 때만 움직이는 게 보수적인 방법이에요.",
+  ]);
+  let synthesis;
+  if (o.verdict === "reduce") {
+    synthesis = opening + "줄이는 쪽으로 본 근거는 이래요. " + enumerate(negSignals.length ? negSignals : ["흐름이 꺾인 점"]) +
+      (posSignals.length ? " 반대로 " + posSignals[0] + "도 있어서, " +
+        (o.actionQty >= o.quantity ? "그래도 방어선이 깨진 게 먼저라 전부 정리하는 쪽이에요." : "전부가 아니라 일부만 줄이고 나머지는 선을 지키는지 보는 거예요.") : "") +
+      " " + caveat;
+  } else if (o.verdict === "take_profit") {
+    synthesis = opening + "수익을 챙기는 쪽으로 본 근거는 이래요. " + enumerate(heatSignals.length ? heatSignals : ["평단 대비 충분히 오른 점"]) +
+      (posSignals.length ? " 다만 " + posSignals[0] + "도 있어서 전부 파는 게 아니라 일부만 확정하고, 나머지는 흐름이 살아 있는 동안만 들고 가는 거예요." : " 그래서 일부를 확정해 내 돈으로 만드는 거예요.") +
+      " " + caveat;
+  } else if (o.verdict === "add_pullback") {
+    const pullbackBits = [];
+    if (o.distMa5 !== null && o.distMa5 !== undefined && o.distMa5 < 0) pullbackBits.push("가격은 5일선보다 " + Math.abs(o.distMa5 * 100).toFixed(1) + "% 눌렸는데 20일선 위는 지키고 있는 점");
+    if (rsi !== null && rsi < 70) pullbackBits.push("RSI가 " + Math.round(rsi) + numRo(rsi) + " 과열이 식은 점");
+    if (o.valueRatio !== null && o.valueRatio !== undefined && o.valueRatio <= 1) pullbackBits.push("거래가 조용해 급하게 파는 사람이 없는 점");
+    synthesis = opening + "더 사도 되는 눌림으로 본 근거는 이래요. " +
+      enumerate(pullbackBits.concat(posSignals).length ? pullbackBits.concat(posSignals) : ["흐름이 위쪽인 점"]) +
+      (negSignals.length ? " 다만 " + negSignals[0] + "도 있어서, 정한 수량까지만 사는 거예요." : "") +
+      " 반대로 마감 가격이 20일선 아래로 내려가면 눌림이 아니라 꺾임이라, 그때는 즉시 멈추는 게 조건이에요. " + caveat;
+  } else if (o.verdict === "watch") {
+    synthesis = opening + "손대지 말고 지켜보는 쪽으로 본 근거는 이래요. " + enumerate(negSignals.length ? negSignals : ["방향이 확인되지 않은 점"]) +
+      (posSignals.length ? " 반대로 " + posSignals[0] + "도 있어서, 지금 확정적으로 팔거나 사기보다 선을 확인하는 게 나아요." : " 확인 없이 움직이면 후회할 가능성이 커요.") +
+      " " + caveat;
+  } else {
+    const balance = posSignals.length && negSignals.length
+      ? "좋은 신호로는 " + posSignals[0] + "가 있고, 조심할 신호로는 " + negSignals[0] + "가 있어요. 어느 쪽도 압도적이지 않아서, 선에 닿기 전에는 움직이지 않는 게 나아요."
+      : posSignals.length
+        ? "좋은 신호는 " + enumerate(posSignals) + " 아직 팔 이유도, 쫓아가 살 이유도 없어서 들고 가는 거예요."
+        : negSignals.length
+          ? "조심할 신호는 " + enumerate(negSignals) + " 그래도 정한 방어선을 깨기 전에는 성급하게 팔지 않는 게 계획이에요."
+          : "뚜렷한 방향 신호가 없어요. 이럴 때 억지로 움직이면 수수료만 나가요.";
+    synthesis = opening + balance + " " + caveat;
+  }
+
+  // ----- 계획 항목별 한 줄 근거 -----
+  if (Array.isArray(o.plan)) {
+    o.plan.forEach((item) => {
+      if (item.kind === "add") {
+        if (item.status === "now")
+          item.why = "근거: 흐름은 위쪽인데 자리만 눌렸어요" + (rsi !== null ? ", RSI " + Math.round(rsi) + numRo(rsi) + " 과열도 아니에요" : "") + ". 추세가 살아 있을 때 싸게 사는 게 눌림 매수예요.";
+        else if (item.status === "wait" && item.price !== null && item.price > price)
+          item.why = "근거: 지금은 20일선 아래라 파는 사람이 이기는 구간이에요. 선 위로 회복해 버티는 걸 확인하고 사면, 조금 비싸도 실패 확률이 줄어요.";
+        else if (item.status === "wait")
+          item.why = "근거: 지금 자리" + (o.distMa20 !== null && o.distMa20 !== undefined ? "는 20일선보다 " + (o.distMa20 * 100).toFixed(1) + "% 위라" : "는") + " 쫓아가 사면 평단만 높아져요. 평균 근처까지 눌릴 때 사는 게 같은 주식도 싸게 사는 방법이에요.";
+        else if (o.retPct <= 0)
+          item.why = "근거: " + (negSignals[0] ? negSignals[0] + "이 보여요" : "흐름 회복이 확인되지 않았어요") + ". 평단을 낮추는 것보다, 흐름이 돌아선 뒤에 사는 게 돈을 지키는 순서예요.";
+        else
+          item.why = "근거: 방향이 정리되지 않은 자리예요" + (rsi !== null && rsi >= 70 ? ", RSI " + Math.round(rsi) + numRo(rsi) + " 과열이기도 해요" : "") + ". 살 자리가 올 때까지 현금을 들고 있는 것도 투자예요.";
+      } else if (item.kind === "stop_loss") {
+        if (item.status === "now")
+          item.why = "근거: 방어선이 이미 깨졌어요" + (negSignals[0] ? ". " + negSignals[0] + "이 그 증거예요" : "") + ". 선을 정했으면 지키는 게 손절의 전부예요.";
+        else if (item.status === "wait" && item.price !== null)
+          item.why = "근거: 그 가격이 지지선이라, 아래로 마감하면 최근에 산 사람들이 한꺼번에 팔려고 해 더 밀릴 수 있어요. 그래서 그 선이 손절 기준이에요.";
+      } else if (item.kind === "take_profit") {
+        if (item.status === "now")
+          item.why = "근거: " + (heatSignals[0] ? heatSignals[0] + "이 겹쳤어요" : "평단 대비 충분히 올랐어요") + ". 팔아서 확정하지 않은 수익은 아직 내 돈이 아니에요.";
+        else if (item.status === "wait" && item.price !== null)
+          item.why = rsi !== null && rsi >= 70
+            ? "근거: RSI " + Math.round(rsi) + numRo(rsi) + " 과열이라 더 사기는 조심스럽지만, 아직 챙길 가격까지 오르진 않았어요. 목표 가격에 닿으면 그때 일부를 확정해요."
+            : "근거: 아직은 " + (rsi !== null ? "RSI " + Math.round(rsi) + numRo(rsi) + " 과열이 아니고, " : "") + "챙길 만큼 오른 자리도 아니에요. 목표 가격이나 과열 신호가 오면 그때 일부를 확정해요.";
+      }
+    });
+  }
+
+  return { history, indicators, synthesis, rsi, macdHistPct, ret60 };
+}
+
 function analyze(h, snap) {
   const bars = snap.bars;
   const closes = bars.map((b) => b.close);
@@ -789,7 +1207,14 @@ function analyze(h, snap) {
     .sort((a, b) => a.value - b.value);
   const supportLevels = levelCandidates.filter((x) => x.value < price * 0.999)
     .sort((a, b) => b.value - a.value);
-  return { verdict, plan, headline, actionKind, actionQty, actionText, nextCondition, quote,
+  const lesson = buildLesson({
+    code: h.code, tradingDate, verdict, headline, actionKind, actionQty, quantity: qty,
+    bars, closes, price, changePct: snap.changePct, marketOpen: snap.marketStatus === "OPEN",
+    flows: snap.flows || [], plan,
+    ma5, ma20, ma60, distMa5, distMa20, rangePos, valueRatio, upTrend, downTrend,
+    high20, low20, retPct: ret * 100, ret5, ret20,
+  });
+  return { verdict, plan, headline, actionKind, actionQty, actionText, nextCondition, quote, lesson,
     sellGuide, buyGuide, remainTrigger, tradingDate, suppressedBySale, remainderSell,
     suppressedByBuy, remainderBuy, buyTriggerBroken,
     price, quantity: qty, avgPrice: h.avgPrice, upTrend, downTrend,
@@ -974,6 +1399,11 @@ const GLOSSARY = [
   ["분할매도", "팔 수량을 한 번에 다 팔지 않고 2~3번 나눠 파는 거예요. 가격을 맞히려는 게 아니라, 한 번에 팔 때의 후회와 체결가 흔들림을 줄이는 방법이에요."],
   ["분할매수", "살 수량을 한 번에 다 사지 않고 2~3번 나눠 사는 거예요. 더 눌릴 때 평단을 낮추고, 오를 때는 쫓아가지 않기 위한 방법이에요."],
   ["실현손익", "실제로 팔아서 확정된 손익이에요. (판 가격 − 평단) × 판 수량으로 계산해요. 팔기 전 평가손익과는 달라요."],
+  ["정배열·역배열", "5일선·20일선·60일선이 위에서 아래로 차례로 얹히면 정배열(흐름이 위쪽), 거꾸로면 역배열(흐름이 아래쪽)이에요. 5일선이 20일선을 위로 뚫으면 골든크로스, 아래로 뚫으면 데드크로스예요."],
+  ["이격도", "현재가가 20일 평균에서 얼마나 떨어졌는지예요. 고무줄처럼 너무 벌어지면 평균 쪽으로 되돌아오려는 힘이 생겨요."],
+  ["RSI", "최근 14일 동안 오른 힘과 내린 힘의 비율을 0~100으로 나타낸 체온계예요. 70을 넘으면 과열, 30 아래면 과매도(너무 많이 팔림)로 봐요."],
+  ["MACD", "단기 평균과 장기 평균의 간격으로 속도가 붙는지를 보는 지표예요. 막대(히스토그램)가 양수면 위쪽 속도, 음수면 아래쪽 속도가 붙은 거예요."],
+  ["지지·저항", "지지선은 떨어질 때 받쳐 주는 바닥, 저항선은 오를 때 막는 천장이에요. 평균선이나 최근 고점·저점이 그 역할을 해요."],
 ];
 const SLICE_COLORS = ["#1b4fd8", "#e02b3c", "#f5a623", "#12b76a", "#a78bfa", "#0ea5e9", "#ec4899", "#84cc16", "#f97316", "#14b8a6"];
 const CASH_COLOR = "#94a3b8";
@@ -1263,6 +1693,24 @@ function planHeadline(item) {
   if (item.kind === "stop_loss") return fmtWon(item.price) + " 아래로 마감하면 " + fmtNum(item.qty) + "주";
   return fmtWon(item.price) + " 오면 " + fmtNum(item.qty) + "주";
 }
+const TONE_COLOR = { good: "var(--up)", bad: "var(--down)", warn: "var(--warn)", neutral: "var(--dim)" };
+function lessonHtml(a) {
+  if (!a.lesson) return "";
+  const L = a.lesson;
+  return '<section class="lesson" aria-label="판단 근거 해설">' +
+    '<h3 class="xbold" style="font-size:1rem;margin:0">왜 이렇게 판단했어요?</h3>' +
+    '<p class="small dim" style="margin:.125rem 0 0">지표 이름은 제대로 쓰고, 뜻은 쉽게 풀었어요. 이 종목 숫자로만 설명합니다.</p>' +
+    (L.history ? '<div style="margin-top:.75rem"><span class="lesson-label">이전 흐름</span>' +
+      '<p class="sm" style="margin:.375rem 0 0">' + esc(L.history) + "</p></div>" : "") +
+    '<ul class="plain lesson-list">' + L.indicators.map((ind) =>
+      '<li class="lesson-row"><div><p class="lesson-term" style="margin:0">' +
+      '<span class="tone-dot" style="background:' + (TONE_COLOR[ind.tone] || TONE_COLOR.neutral) + '" aria-hidden="true"></span>' +
+      esc(ind.term) + '</p><span class="lesson-value">' + esc(ind.value) + "</span></div>" +
+      '<p class="sm dim" style="margin:0;line-height:1.65">' + esc(ind.plain) + "</p></li>").join("") +
+    "</ul>" +
+    '<div style="margin-top:.75rem"><span class="lesson-label">그래서 결론</span>' +
+    '<p class="sm" style="margin:.375rem 0 0">' + esc(L.synthesis) + "</p></div></section>";
+}
 function planHtml(a) {
   return '<section aria-label="물타기 손절 익절 계획" style="margin-top:1.25rem">' +
     '<h3 class="xbold" style="font-size:1rem;margin:0">딱 이렇게 하세요</h3>' +
@@ -1274,6 +1722,7 @@ function planHtml(a) {
       '<span class="ml-auto" style="white-space:nowrap;border-radius:999px;padding:.25rem .625rem;font-size:.75rem;font-weight:800;' + PLAN_STATUS[item.status][1] + '">' + PLAN_STATUS[item.status][0] + "</span></div>" +
       '<p class="xbold" style="font-size:1.125rem;line-height:1.4;margin:.375rem 0 0">' + esc(planHeadline(item)) + "</p>" +
       '<p class="sm dim" style="line-height:1.6;margin:.25rem 0 0">' + esc(item.detail) + "</p>" +
+      (item.why ? '<p class="small" style="line-height:1.6;margin:.375rem 0 0;font-weight:500">' + esc(item.why) + "</p>" : "") +
       (item.timing ? '<p class="sm" style="display:flex;gap:.375rem;align-items:flex-start;background:var(--surface);border-radius:.5rem;padding:.5rem .75rem;margin:.5rem 0 0;line-height:1.6;font-weight:500">' +
         icon("clock", 15) + "<span>" + esc(item.timing) + "</span></p>" : "") +
       "</li>").join("") +
@@ -1415,7 +1864,7 @@ function chartHtml(v) {
 }
 
 // ---------- 종목별 채팅 (앱 데이터 기준, 대화하듯 쉽게 설명) ----------
-const QUICK_QUESTIONS = ["왜 그렇게 판단했어?", "얼마까지 오를 것 같아?", "물타기 가격과 시점 다시 알려줘", "손절은 왜 그 가격이야?", "수급은 어때?", "지금 팔아야 해, 들고 가야 해?"];
+const QUICK_QUESTIONS = ["왜 그렇게 판단했어?", "이전 흐름은 어때?", "얼마까지 오를 것 같아?", "물타기 가격과 시점 다시 알려줘", "손절은 왜 그 가격이야?", "수급은 어때?", "지금 팔아야 해, 들고 가야 해?"];
 const FOLLOWUP_QUESTIONS = ["왜 그렇게 봐?", "얼마까지 오를 것 같아?", "쉽게 설명해줘", "몇 주 하면 돼?"];
 
 // 질문에 적힌 특정 가격을 읽는다. 예: 8만원, 7만5천원, 7.2만원, 72000원
@@ -1486,12 +1935,28 @@ function outlookText(v, a, snap) {
     fmtWon(o.target2) + " 근처까지 열릴 수 있어요.\n" +
     "아래쪽으로는 " + fmtWon(o.down1.value) + " 근처(" + o.down1.label + ")가 1차 방어선이에요. 거길 아래로 마감하면 더 내려갈 수 있으니 그때는 계획을 바꿔야 해요.\n" +
     direction + "\n" +
+    (a.lesson && a.lesson.rsi !== null
+      ? "힘으로 보면 RSI가 " + Math.round(a.lesson.rsi) + "예요. " +
+        (a.lesson.rsi >= 70 ? "과열 구간이라 위쪽 가격에 닿아도 잠깐 식을 수 있어요. "
+          : a.lesson.rsi >= 55 ? "강하지만 과열은 아니라 위쪽 가격을 노려볼 힘이 있어요. "
+          : a.lesson.rsi < 30 ? "과매도 구간이라 반등이 나올 수 있지만, 선 회복 확인이 먼저예요. "
+          : a.lesson.rsi < 45 ? "힘이 약한 구간이라 위쪽 가격까지는 시간이 걸릴 수 있어요. "
+          : "중립 구간이라 방향은 선을 넘는 쪽으로 정해질 가능성이 커요. ")
+      : "") +
     "이 숫자는 이렇게 잡았어요. 최근 하루 변동폭이 평균 약 " + o.vol.toFixed(1) + "%라, 1주일(5거래일)이면 대략 ±" +
     o.weekMove.toFixed(1) + "% 움직이는 게 보통이에요. 거기에 최근 고점·저점과 평균가격 선들을 겹쳐서 잡은 어림이라, 딱 그 가격에서 멈춘다는 뜻은 아니에요. " +
     timingToPriceText(a, o.target1.value);
 }
 // 판단 기준을 쉽게: 추세 / 자리 / 거래·수급 세 가지만 본다
 function methodText(v, a, snap) {
+  if (a.lesson) {
+    const L = a.lesson;
+    return "자, 차근차근 볼게요. 결론은 「" + a.headline + "」예요. 지표 이름은 제대로 쓰고, 뜻은 쉽게 풀어 드릴게요.\n\n" +
+      (L.history ? "[이전 흐름]\n" + L.history + "\n\n" : "") +
+      "[지표 하나씩]\n" + L.indicators.map((ind) => "• " + ind.term + " (" + ind.value + ") — " + ind.plain).join("\n") +
+      "\n\n[그래서 결론]\n" + L.synthesis +
+      "\n다음에 확인할 건 이거 하나예요. " + a.nextCondition;
+  }
   const maLine = (label, val) => label + " " + (val ? fmtWon(val) : "데이터 부족");
   const trendPlain = a.upTrend
     ? "짧은 평균(5일선)이 긴 평균(20일선·60일선) 위에 차례로 얹혀 있어요. 최근에 산 사람들이 이기고 있는 모양이라, 흐름은 위쪽이에요."
@@ -1744,6 +2209,10 @@ function chatAnswer(v, question, views, evalSum) {
       (a.retPct < 0 ? " 본전까지는 여기서 " + toBreakeven.toFixed(1) + "% 올라야 해요. 그 숫자만 보고 버티진 마세요. 흐름이 꺾이면 본전보다 손절선이 먼저예요." : " 수익 구간이에요. 챙길 선과 지킬 선을 정해 두는 게 중요해요.") +
       (myTrades.length ? "\n이미 팔아서 확정된 실현손익은 누적 " + (totalRealized > 0 ? "+" : "") + fmtWon(totalRealized) + "예요. 그 기록까지 기억하고 조언하고 있어요." : "");
   }
+  if (/이전흐름|과거흐름|그동안|히스토리/.test(q) && a.lesson)
+    return intro + "이전 흐름부터 짚어 드릴게요.\n" + a.lesson.history +
+      "\n\n그래서 지금 결론은 「" + a.headline + "」예요. " + a.lesson.synthesis +
+      "\n다음에 확인할 건 이거 하나예요. " + a.nextCondition;
   if (/왜|기준|쉽게|설명|분석방법|어떻게판단|근거/.test(q))
     return methodText(v, a, snap);
   if (/얼마까지|목표가|전망|오를것|내릴것|어디까지|예상/.test(q))
@@ -1858,6 +2327,7 @@ function cardHtml(v, expanded) {
         '<p class="sm dim" style="display:flex;gap:.375rem;align-items:flex-start;line-height:1.6;margin:.5rem 0 0">' +
         icon("shield", 15) + "<span>" + esc(a.nextCondition) + "</span></p>" + quoteHtml(a.quote) +
         tradeActionHtml(v) + "</div>" +
+        lessonHtml(a) +
         planHtml(a) +
         tradeHistoryHtml(store.trades.filter((t) => t.holdingId === v.id), "매매 기록") +
         (v.flows.length ? flowPanelHtml(v.flows, snap.marketStatus === "OPEN") : "") +
@@ -1939,7 +2409,7 @@ function render() {
   if (views.length === 0) {
     holdingsHtml = '<section class="card" style="margin-top:1.5rem;padding:1.25rem">' +
       '<h1 class="xbold" style="font-size:1.25rem;line-height:1.4;margin:0">보유 종목을 입력하면<br>오늘 차트 기준으로 판정해 드려요</h1>' +
-      '<p class="sm dim" style="line-height:1.6;margin:.5rem 0 0">종목명·종목번호·평단·보유수량을 넣으면, 종목마다 물타기·손절·익절을 어느 가격에 몇 주 하면 되는지 딱 정해서 알려드려요. 돌려 말하지 않습니다. 사세요, 파세요, 하지 마세요로 말해요. 외국인·기관·개인 수급과 그 규모도 보여주고, 종목마다 있는 채팅창에서 물어볼 수도 있어요. 팔라고 할 때는 추천 매도 가격과 분할매도, 사라고 할 때는 추천 매수 가격과 분할매수 방법까지 알려줘요. 「팔았어 / 샀어」 버튼에서 실제로 거래한 수량을 고쳐 적으면, 그 수량을 기억해서 보유·평단·현금을 바꾼 뒤 다시 분석해요. 채팅에서는 왜 그렇게 판단했는지, 대략 어느 가격까지 볼 수 있는지도 쉽게 풀어드려요. 기준은 가장 보수적으로 잡아요.</p>' +
+      '<p class="sm dim" style="line-height:1.6;margin:.5rem 0 0">종목명·종목번호·평단·보유수량을 넣으면, 종목마다 물타기·손절·익절을 어느 가격에 몇 주 하면 되는지 딱 정해서 알려드려요. 돌려 말하지 않습니다. 사세요, 파세요, 하지 마세요로 말해요. 외국인·기관·개인 수급과 그 규모도 보여주고, 종목마다 있는 채팅창에서 물어볼 수도 있어요. 팔라고 할 때는 추천 매도 가격과 분할매도, 사라고 할 때는 추천 매수 가격과 분할매수 방법까지 알려줘요. 「팔았어 / 샀어」 버튼에서 실제로 거래한 수량을 고쳐 적으면, 그 수량을 기억해서 보유·평단·현금을 바꾼 뒤 다시 분석해요. 종목마다 이전 흐름과 이동평균 배열·이격도·RSI·MACD 같은 지표를 그 종목 숫자로 쉽게 풀어, 왜 그렇게 판단했는지 강사처럼 설명해 드려요. 채팅에서도 같은 근거로 답해요. 기준은 가장 보수적으로 잡아요.</p>' +
       '<div style="margin-top:1.25rem">' + holdingFormHtml(null, "종목 추가하고 분석하기") + "</div></section>";
   } else {
     holdingsHtml = '<ul class="plain" style="margin-top:1.25rem;display:grid;gap:.75rem">' +
@@ -1971,7 +2441,7 @@ function render() {
     holdingsHtml +
     orphanHtml +
     '<footer class="small dim" style="margin-top:2rem;line-height:1.6">' +
-    "<p>판단 기준은 하루 단위 차트예요. 최근 흐름이 위로 향하는지, 최근 5일·20일 평균가격 위에 있는지, 오늘 거래된 금액이 평소와 어떤지, 평단보다 얼마나 올랐는지를 봐요. 흐름이 아래로 꺾이면 손절, 수익 구간에서 너무 빨리 오르면 익절, 흐름이 위로 향하는데 잠깐 눌릴 때만 물타기를 권해요. 손실 구간에서는 물타기를 권하지 않아요.</p>" +
+    "<p>판단 기준은 하루 단위 차트예요. 최근 흐름이 위로 향하는지, 최근 5일·20일 평균가격 위에 있는지, 오늘 거래된 금액이 평소와 어떤지, 평단보다 얼마나 올랐는지를 봐요. 흐름이 아래로 꺾이면 손절, 수익 구간에서 너무 빨리 오르면 익절, 흐름이 위로 향하는데 잠깐 눌릴 때만 물타기를 권해요. 손실 구간에서는 물타기를 권하지 않아요. 종목마다 「왜 이렇게 판단했어요?」 해설에서 이전 흐름과 이동평균 배열·이격도·RSI·MACD·거래대금·수급을 그 종목 숫자로 풀어 설명해요. 지표는 미래를 맞히는 게 아니라 지금 힘의 방향을 보여주는 참고예요.</p>" +
     "<p>현금 조언은 전체 자산(주식 평가금액 + 가용 현금) 중 현금 비중 기준이에요. 10% 미만이면 현금을 더 확보하고 물타기를 멈추고, 20~40%면 계획 가격에서만 물타기를 검토하고, 40%를 넘어도 한 번에 다 쓰지 않는 쪽으로 권해요.</p>" +
     "<p>외국인·기관·개인 수급은 장 마감 후 확정되는 데이터예요. 장중에는 전 거래일 확정치가 최신이고, 마감 후 새로고침하면 당일 확정치로 바뀌어요. 시세는 새로고침 시점 기준이에요.</p>" +
     "<p>매도·매수 판정에서 「팔았어 / 샀어」를 누르면 실제로 거래한 수량·가격을 고쳐 적을 수 있어요. 고친 수량 그대로 보유수량이 바뀌고, 매수하면 평단도 다시 계산되며, 가용 현금을 입력해 둔 경우 판 돈은 더해지고 쓴 돈은 빠져요. 매매 기록은 기억해 두고, 같은 이유로 또 사거나 팔라고 하지 않은 채 바뀐 보유·평단으로 다시 분석해요. 일부만 거래했으면 남은 수량을 이어서 알려주고, 「안 팔았어 / 안 샀어」를 누르면 다음 거래일이나 판정이 바뀔 때까지 다시 묻지 않아요. 판정과 다르게 직접 거래한 것도 기록할 수 있고, 잘못 눌렀으면 매매 기록의 되돌리기로 복원할 수 있어요.</p>" +
